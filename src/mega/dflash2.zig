@@ -271,6 +271,31 @@ pub const DCutState = struct {
     }
 };
 
+pub const QuantMode = enum(u32) {
+    bf16 = 0,
+    q8 = 1,
+    q4 = 2,
+    q4_q8head = 3,
+};
+
+pub const QuantSlice = struct {
+    q_off: u64,
+    s_off: u64,
+    m: u32,
+    n: u32,
+    is_q8: bool,
+};
+
+pub const QuantLayer = struct {
+    q_proj: QuantSlice,
+    k_proj: QuantSlice,
+    v_proj: QuantSlice,
+    o_proj: QuantSlice,
+    gate_proj: QuantSlice,
+    up_proj: QuantSlice,
+    down_proj: QuantSlice,
+};
+
 pub const Draft = struct {
     gpa: std.mem.Allocator,
     cfg: Config,
@@ -311,7 +336,14 @@ pub const Draft = struct {
     top_ids: metal.Buffer,
     out_tokens: metal.Buffer,
     splitk_buf: metal.Buffer,
+    att_partials: metal.Buffer,
     splitk_max_m: u32,
+    quant_mode: QuantMode = .bf16,
+    q_buf: ?metal.Buffer = null,
+    s_buf: ?metal.Buffer = null,
+    fc_q: ?QuantSlice = null,
+    unembed_q: ?QuantSlice = null,
+    quant_layers: ?[]QuantLayer = null,
 
     // Scratch offsets inside `arena` (words)
     off_ctx_proj: u32,
@@ -569,6 +601,8 @@ pub const Draft = struct {
         const splitk_max_m: u32 = @max(H, q_dim);
         const splitk_buf = try target.ctx.alloc(8 * @as(usize, B) * splitk_max_m);
         errdefer splitk_buf.deinit();
+        const att_partials = try target.ctx.alloc(16 * @as(usize, cfg.num_attention_heads) * 8 * 132);
+        errdefer att_partials.deinit();
 
         var d2_spin = target.knobs.d2_spin;
         if (std.c.getenv("NANO_DFLASH_SPIN")) |raw| {
@@ -593,6 +627,98 @@ pub const Draft = struct {
             const s = std.mem.trim(u8, std.mem.span(raw), " \t");
             if (s.len > 0) {
                 dcut_r_min = std.fmt.parseInt(u32, s, 10) catch return error.InvalidDraftBlock;
+            }
+        }
+
+        var raw_quant: u32 = target.knobs.dflash_quant;
+        if (std.c.getenv("NANO_DFLASH_QUANT")) |raw| {
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t");
+            if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "0")) {
+                raw_quant = 0;
+            } else if (std.mem.eql(u8, s, "q8") or std.mem.eql(u8, s, "1")) {
+                raw_quant = 1;
+            } else if (std.mem.eql(u8, s, "q4") or std.mem.eql(u8, s, "2")) {
+                raw_quant = 2;
+            } else if (std.mem.eql(u8, s, "q4_q8head") or std.mem.eql(u8, s, "3")) {
+                raw_quant = 3;
+            } else return error.InvalidDflashQuant;
+        }
+        if (raw_quant > 3) return error.InvalidDflashQuant;
+        var quant_mode: QuantMode = @enumFromInt(raw_quant);
+
+        var q_buf: ?metal.Buffer = null;
+        errdefer if (q_buf) |qb| qb.deinit();
+        var s_buf: ?metal.Buffer = null;
+        errdefer if (s_buf) |sb| sb.deinit();
+        var fc_q: ?QuantSlice = null;
+        var unembed_q: ?QuantSlice = null;
+        var quant_layers: ?[]QuantLayer = null;
+        errdefer if (quant_layers) |ql| gpa.free(ql);
+
+        if (quant_mode != .bf16) {
+            const in_w = num_capture * H;
+            const can_quant = blk: {
+                if (H % 128 != 0 or in_w % 128 != 0 or q_dim % 128 != 0 or I % 128 != 0) break :blk false;
+                if (q_dim % 16 != 0 or kv_dim % 16 != 0 or I % 16 != 0 or H % 16 != 0) break :blk false;
+                if (fc.tensor.dtype != .bf16 or fc.quant != null) break :blk false;
+                if (unembed.tensor.dtype != .bf16 or unembed.quant != null) break :blk false;
+                for (layers) |lw| {
+                    for ([_]weights.Weight{ lw.q_proj, lw.k_proj, lw.v_proj, lw.o_proj, lw.gate_proj, lw.up_proj, lw.down_proj }) |w| {
+                        if (w.tensor.dtype != .bf16 or w.quant != null) break :blk false;
+                    }
+                }
+                break :blk true;
+            };
+            if (can_quant) {
+                const layers_q8 = quant_mode == .q8;
+                const head_q8 = quant_mode == .q8 or quant_mode == .q4_q8head;
+                var q_cur: u64 = 0;
+                var s_cur: u64 = 0;
+
+                const ql = try gpa.alloc(QuantLayer, cfg.num_hidden_layers);
+                quant_layers = ql;
+
+                const head_pad_m: u32 = ((valid_vocab + 31) / 32) * 32;
+                const u_qs = reserveQuantSlice(valid_vocab, head_pad_m, H, head_q8, &q_cur, &s_cur);
+                unembed_q = u_qs;
+
+                const fc_pad_m: u32 = ((H + 15) / 16) * 16;
+                const f_qs = reserveQuantSlice(H, fc_pad_m, in_w, layers_q8, &q_cur, &s_cur);
+                fc_q = f_qs;
+
+                for (ql) |*dql| {
+                    dql.* = .{
+                        .q_proj = reserveQuantSlice(q_dim, ((q_dim + 15) / 16) * 16, H, layers_q8, &q_cur, &s_cur),
+                        .k_proj = reserveQuantSlice(kv_dim, ((kv_dim + 15) / 16) * 16, H, layers_q8, &q_cur, &s_cur),
+                        .v_proj = reserveQuantSlice(kv_dim, ((kv_dim + 15) / 16) * 16, H, layers_q8, &q_cur, &s_cur),
+                        .o_proj = reserveQuantSlice(H, ((H + 15) / 16) * 16, q_dim, layers_q8, &q_cur, &s_cur),
+                        .gate_proj = reserveQuantSlice(I, ((I + 15) / 16) * 16, H, layers_q8, &q_cur, &s_cur),
+                        .up_proj = reserveQuantSlice(I, ((I + 15) / 16) * 16, H, layers_q8, &q_cur, &s_cur),
+                        .down_proj = reserveQuantSlice(H, ((H + 15) / 16) * 16, I, layers_q8, &q_cur, &s_cur),
+                    };
+                }
+
+                const qb = try target.ctx.alloc(@max(@as(usize, 1), @as(usize, @intCast((q_cur + 3) / 4))));
+                q_buf = qb;
+                const sb = try target.ctx.alloc(@max(@as(usize, 1), @as(usize, @intCast((s_cur + 3) / 4))));
+                s_buf = sb;
+
+                var qctx = target.ctx;
+                qctx.nano_dispatch_flags = gpu.d2_concurrent;
+                try dispatchQuantizeWeight(qctx, unembed, head_pad_m, u_qs, qb, sb);
+                try dispatchQuantizeWeight(qctx, fc, fc_pad_m, f_qs, qb, sb);
+                for (layers, ql) |lw, dql| {
+                    try dispatchQuantizeWeight(qctx, lw.q_proj, ((q_dim + 15) / 16) * 16, dql.q_proj, qb, sb);
+                    try dispatchQuantizeWeight(qctx, lw.k_proj, ((kv_dim + 15) / 16) * 16, dql.k_proj, qb, sb);
+                    try dispatchQuantizeWeight(qctx, lw.v_proj, ((kv_dim + 15) / 16) * 16, dql.v_proj, qb, sb);
+                    try dispatchQuantizeWeight(qctx, lw.o_proj, ((H + 15) / 16) * 16, dql.o_proj, qb, sb);
+                    try dispatchQuantizeWeight(qctx, lw.gate_proj, ((I + 15) / 16) * 16, dql.gate_proj, qb, sb);
+                    try dispatchQuantizeWeight(qctx, lw.up_proj, ((I + 15) / 16) * 16, dql.up_proj, qb, sb);
+                    try dispatchQuantizeWeight(qctx, lw.down_proj, ((H + 15) / 16) * 16, dql.down_proj, qb, sb);
+                }
+                try gpu.finishWait(qctx, d2_spin, null);
+            } else {
+                quant_mode = .bf16;
             }
         }
 
@@ -630,7 +756,14 @@ pub const Draft = struct {
             .top_ids = top_ids,
             .out_tokens = out_tokens,
             .splitk_buf = splitk_buf,
+            .att_partials = att_partials,
             .splitk_max_m = splitk_max_m,
+            .quant_mode = quant_mode,
+            .q_buf = q_buf,
+            .s_buf = s_buf,
+            .fc_q = fc_q,
+            .unembed_q = unembed_q,
+            .quant_layers = quant_layers,
             .off_ctx_proj = off_ctx_proj,
             .off_k_ctx = off_k_ctx,
             .off_v_ctx = off_v_ctx,
@@ -656,6 +789,10 @@ pub const Draft = struct {
     }
 
     pub fn deinit(self: *Draft) void {
+        if (self.quant_layers) |ql| self.gpa.free(ql);
+        if (self.s_buf) |sb| sb.deinit();
+        if (self.q_buf) |qb| qb.deinit();
+        self.att_partials.deinit();
         self.splitk_buf.deinit();
         self.out_tokens.deinit();
         self.top_ids.deinit();
@@ -676,6 +813,29 @@ pub const Draft = struct {
         self.gpa.free(self.trace_indices);
         self.gpa.free(self.cfg.target_layer_ids);
         self.gpa.destroy(self);
+    }
+
+    fn reserveQuantSlice(m: u32, pad_m: u32, n: u32, is_q8: bool, q_cur: *u64, s_cur: *u64) QuantSlice {
+        const q_off = q_cur.*;
+        const s_off = s_cur.*;
+        const groups: u64 = @as(u64, pad_m) * (n / 32);
+        const q_len = groups * (if (is_q8) @as(u64, 32) else 16);
+        const s_len = groups * 2;
+        q_cur.* += ((q_len + 15) / 16) * 16;
+        s_cur.* += ((s_len + 15) / 16) * 16;
+        return .{ .q_off = q_off, .s_off = s_off, .m = m, .n = n, .is_q8 = is_q8 };
+    }
+
+    fn dispatchQuantizeWeight(ctx: metal.Context, w: weights.Weight, pad_m: u32, qs: QuantSlice, q_buf: metal.Buffer, s_buf: metal.Buffer) !void {
+        var qp: gpu.Params = .{
+            .w = w.tensor.offset,
+            .s = qs.q_off,
+            .b = qs.s_off,
+            .m = qs.m,
+            .pad_r = pad_m,
+            .n = qs.n,
+        };
+        try gpu.dispatch(ctx, if (qs.is_q8) "df_quantize_bf16_to_q8" else "df_quantize_bf16_to_q4", &.{ w.buffer, q_buf, s_buf }, &qp, @as(usize, pad_m) * qs.n, 256);
     }
 
     pub fn reset(self: *Draft) void {
@@ -781,6 +941,59 @@ pub const Draft = struct {
         try gpu.dispatch(first_ctx, "df_bf16_linear_tile", &.{ src_buf, w.buffer, dst_buf }, &p, tiles_m * tiles_r * 128, 128);
     }
 
+    fn dispatchQuantLinear(
+        self: *const Draft,
+        ctx: metal.Context,
+        src_buf: metal.Buffer,
+        src_off: u32,
+        src_stride: u32,
+        wq: QuantSlice,
+        dst_buf: metal.Buffer,
+        dst_off: u32,
+        dst_stride: u32,
+        rows: u32,
+        round_out: bool,
+        concurrent_first: bool,
+    ) !void {
+        const qb = self.q_buf orelse return error.MissingQuantBuffers;
+        const sb = self.s_buf orelse return error.MissingQuantBuffers;
+        var first_ctx = ctx;
+        if (concurrent_first) first_ctx.nano_dispatch_flags = gpu.d2_concurrent;
+        var barrier_ctx = ctx;
+        barrier_ctx.nano_dispatch_flags = null;
+        var p: gpu.Params = .{
+            .w = wq.q_off,
+            .s = wq.s_off,
+            .rows = rows,
+            .row0 = 0,
+            .x = src_off,
+            .xs = src_stride,
+            .y = dst_off,
+            .ys = dst_stride,
+            .n = wq.n,
+            .m = wq.m,
+            .flags = if (round_out) gpu.flag_round_out else 0,
+        };
+        if (wq.m >= 16384) {
+            try gpu.dispatch(first_ctx, if (wq.is_q8) "df_q8_mma_m8n32" else "df_q4_mma_m8n32", &.{ src_buf, qb, sb, dst_buf }, &p, ((@as(usize, wq.m) + 31) / 32) * 128, 128);
+            return;
+        }
+        const n_tiles: u32 = (wq.m + 15) / 16;
+        const k_blocks: u32 = wq.n / 128;
+        const desired: u32 = if (n_tiles >= 256 or (n_tiles >= 120 and wq.n <= 2304)) 1 else (384 + n_tiles - 1) / n_tiles;
+        const max_by_k: u32 = @max(@as(u32, 1), k_blocks / 4);
+        const can_split = (wq.m % 16 == 0) and (dst_off % 4 == 0) and (dst_stride % 4 == 0) and (wq.m <= self.splitk_max_m);
+        const splits: u32 = if (can_split) @min(@as(u32, 8), @min(desired, max_by_k)) else 1;
+        p.taps = splits;
+        const kname: [:0]const u8 = if (wq.is_q8) "df_q8_mma_m8n16" else "df_q4_mma_m8n16";
+        if (splits == 1) {
+            try gpu.dispatch(first_ctx, kname, &.{ src_buf, qb, sb, dst_buf }, &p, @as(usize, n_tiles) * 64, 64);
+        } else {
+            try gpu.dispatch(first_ctx, kname, &.{ src_buf, qb, sb, self.splitk_buf }, &p, @as(usize, splits) * n_tiles * 64, 64);
+            try gpu.dispatch(barrier_ctx, "df_bf16_splitk_reduce", &.{ self.splitk_buf, dst_buf }, &p, @as(usize, rows) * (wq.m / 4), 256);
+        }
+    }
+
     fn dispatchNorm(ctx: metal.Context, buf: metal.Buffer, w: weights.Weight, x_off: u32, xs: u32, y_off: u32, ys: u32, rows: u32, heads: u32, n: u32, eps: f32, round_out: bool) !void {
         var p: gpu.Params = .{
             .w = w.tensor.offset,
@@ -826,27 +1039,46 @@ pub const Draft = struct {
         while (start < rows) {
             const chunk = @min(self.commit_chunk, rows - start);
             const src_off = start * in_w;
-            try self.dispatchLinear(mctx, self.capture_buf, src_off, in_w, self.fc, self.arena, self.off_ctx_proj, H, chunk, H, in_w, false, false, start == 0);
+            if (chunk <= 8 and self.fc_q != null and self.q_buf != null and self.s_buf != null and in_w % 128 == 0 and src_off % 4 == 0 and self.off_ctx_proj % 4 == 0 and H % 16 == 0) {
+                try self.dispatchQuantLinear(mctx, self.capture_buf, src_off, in_w, self.fc_q.?, self.arena, self.off_ctx_proj, H, chunk, false, start == 0);
+            } else {
+                try self.dispatchLinear(mctx, self.capture_buf, src_off, in_w, self.fc, self.arena, self.off_ctx_proj, H, chunk, H, in_w, false, false, start == 0);
+            }
             try dispatchNorm(mctx, self.arena, self.hidden_norm, self.off_ctx_proj, H, self.off_ctx_proj, H, chunk, 1, H, self.cfg.rms_norm_eps, false);
 
-            for (self.layers, self.k_rings, self.v_rings) |lw, k_ring, v_ring| {
-                const can_multi_kv = chunk <= 8 and lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
-                    lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
-                    H % 64 == 0 and kv_dim % 16 == 0 and self.off_ctx_proj % 4 == 0 and H % 4 == 0 and
-                    lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0 and
+            for (self.layers, self.k_rings, self.v_rings, 0..) |lw, k_ring, v_ring, li| {
+                const use_q_kv = chunk <= 8 and self.quant_layers != null and self.q_buf != null and self.s_buf != null and
+                    H % 128 == 0 and kv_dim % 16 == 0 and self.off_ctx_proj % 4 == 0 and H % 4 == 0 and
                     self.off_k_ctx % 4 == 0 and self.off_v_ctx % 4 == 0 and kv_dim % 4 == 0;
-                if (can_multi_kv) {
+                if (use_q_kv) {
+                    const lq = self.quant_layers.?[li];
                     var mx: gpu.ParamsX = .{
                         .p = .{ .rows = chunk, .row0 = 0, .x = self.off_ctx_proj, .xs = H, .n = H },
                         .count = 2,
                     };
-                    mx.mat[0] = .{ .w = lw.k_proj.tensor.offset, .m = kv_dim, .y = self.off_k_ctx, .ys = kv_dim };
-                    mx.mat[1] = .{ .w = lw.v_proj.tensor.offset, .m = kv_dim, .y = self.off_v_ctx, .ys = kv_dim };
+                    mx.mat[0] = .{ .w = lq.k_proj.q_off, .s = lq.k_proj.s_off, .m = kv_dim, .y = self.off_k_ctx, .ys = kv_dim };
+                    mx.mat[1] = .{ .w = lq.v_proj.q_off, .s = lq.v_proj.s_off, .m = kv_dim, .y = self.off_v_ctx, .ys = kv_dim };
                     const total_tiles: usize = 2 * @as(usize, kv_dim / 16);
-                    try gpu.dispatch(ctx, "df_multi_bf16_mma_m8n16_direct", &.{ self.arena, lw.k_proj.buffer, self.arena }, &mx, total_tiles * 64, 64);
+                    try gpu.dispatch(ctx, if (lq.k_proj.is_q8) "df_multi_q8_mma_m8n16" else "df_multi_q4_mma_m8n16", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, total_tiles * 64, 64);
                 } else {
-                    try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.k_proj, self.arena, self.off_k_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
-                    try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.v_proj, self.arena, self.off_v_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
+                    const can_multi_kv = chunk <= 8 and lw.k_proj.buffer.handle == lw.v_proj.buffer.handle and
+                        lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
+                        H % 64 == 0 and kv_dim % 16 == 0 and self.off_ctx_proj % 4 == 0 and H % 4 == 0 and
+                        lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0 and
+                        self.off_k_ctx % 4 == 0 and self.off_v_ctx % 4 == 0 and kv_dim % 4 == 0;
+                    if (can_multi_kv) {
+                        var mx: gpu.ParamsX = .{
+                            .p = .{ .rows = chunk, .row0 = 0, .x = self.off_ctx_proj, .xs = H, .n = H },
+                            .count = 2,
+                        };
+                        mx.mat[0] = .{ .w = lw.k_proj.tensor.offset, .m = kv_dim, .y = self.off_k_ctx, .ys = kv_dim };
+                        mx.mat[1] = .{ .w = lw.v_proj.tensor.offset, .m = kv_dim, .y = self.off_v_ctx, .ys = kv_dim };
+                        const total_tiles: usize = 2 * @as(usize, kv_dim / 16);
+                        try gpu.dispatch(ctx, "df_multi_bf16_mma_m8n16_direct", &.{ self.arena, lw.k_proj.buffer, self.arena }, &mx, total_tiles * 64, 64);
+                    } else {
+                        try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.k_proj, self.arena, self.off_k_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
+                        try self.dispatchLinear(ctx, self.arena, self.off_ctx_proj, H, lw.v_proj, self.arena, self.off_v_ctx, kv_dim, chunk, kv_dim, H, false, false, false);
+                    }
                 }
 
                 if (can_kv_fused and fastWeightAligned(lw.k_norm)) {
@@ -948,7 +1180,8 @@ pub const Draft = struct {
             try dispatchNorm(ctx, self.arena, en, self.off_hidden, H, self.off_hidden, H, B, 1, H, self.cfg.rms_norm_eps, true);
         }
 
-        for (self.layers, self.k_rings, self.v_rings) |lw, k_ring, v_ring| {
+        for (self.layers, self.k_rings, self.v_rings, 0..) |lw, k_ring, v_ring, li| {
+            const has_q = self.quant_layers != null and self.q_buf != null and self.s_buf != null and B <= 8;
             // Attention block
             try dispatchNorm(ctx, self.arena, lw.input_layernorm, self.off_hidden, H, self.off_norm, H, B, 1, H, self.cfg.rms_norm_eps, false);
             try self.dispatchLinear(ctx, self.arena, self.off_norm, H, lw.attn_conv_proj, self.arena, self.off_conv_dyn, conv_proj_dim, B, conv_proj_dim, H, false, false, false);
@@ -975,27 +1208,43 @@ pub const Draft = struct {
                 try gpu.dispatch(ctx, "df_grouped_dyn_conv", &.{ self.arena, lw.attn_conv_base.buffer }, &ac0, @as(usize, B) * H, 256);
             }
 
-            const can_multi_qkv = B <= 8 and
-                lw.q_proj.buffer.handle == lw.k_proj.buffer.handle and
-                lw.q_proj.buffer.handle == lw.v_proj.buffer.handle and
-                lw.q_proj.tensor.dtype == .bf16 and lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
-                H % 64 == 0 and q_dim % 16 == 0 and kv_dim % 16 == 0 and self.off_conv_x % 4 == 0 and H % 4 == 0 and
-                lw.q_proj.tensor.offset % 16 == 0 and lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0 and
+            const use_q_qkv = has_q and H % 128 == 0 and q_dim % 16 == 0 and kv_dim % 16 == 0 and
+                self.off_conv_x % 4 == 0 and H % 4 == 0 and
                 self.off_q % 4 == 0 and self.off_k % 4 == 0 and self.off_v % 4 == 0 and q_dim % 4 == 0 and kv_dim % 4 == 0;
-            if (can_multi_qkv) {
+            if (use_q_qkv) {
+                const lq = self.quant_layers.?[li];
                 var mx: gpu.ParamsX = .{
                     .p = .{ .rows = B, .row0 = 0, .x = self.off_conv_x, .xs = H, .n = H },
                     .count = 3,
                 };
-                mx.mat[0] = .{ .w = lw.q_proj.tensor.offset, .m = q_dim, .y = self.off_q, .ys = q_dim };
-                mx.mat[1] = .{ .w = lw.k_proj.tensor.offset, .m = kv_dim, .y = self.off_k, .ys = kv_dim };
-                mx.mat[2] = .{ .w = lw.v_proj.tensor.offset, .m = kv_dim, .y = self.off_v, .ys = kv_dim };
+                mx.mat[0] = .{ .w = lq.q_proj.q_off, .s = lq.q_proj.s_off, .m = q_dim, .y = self.off_q, .ys = q_dim };
+                mx.mat[1] = .{ .w = lq.k_proj.q_off, .s = lq.k_proj.s_off, .m = kv_dim, .y = self.off_k, .ys = kv_dim };
+                mx.mat[2] = .{ .w = lq.v_proj.q_off, .s = lq.v_proj.s_off, .m = kv_dim, .y = self.off_v, .ys = kv_dim };
                 const total_tiles: usize = @as(usize, q_dim / 16) + 2 * @as(usize, kv_dim / 16);
-                try gpu.dispatch(ctx, "df_multi_bf16_mma_m8n16_direct", &.{ self.arena, lw.q_proj.buffer, self.arena }, &mx, total_tiles * 64, 64);
+                try gpu.dispatch(ctx, if (lq.q_proj.is_q8) "df_multi_q8_mma_m8n16" else "df_multi_q4_mma_m8n16", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, total_tiles * 64, 64);
             } else {
-                try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.q_proj, self.arena, self.off_q, q_dim, B, q_dim, H, false, false, false);
-                try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.k_proj, self.arena, self.off_k, kv_dim, B, kv_dim, H, false, false, false);
-                try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.v_proj, self.arena, self.off_v, kv_dim, B, kv_dim, H, false, false, false);
+                const can_multi_qkv = B <= 8 and
+                    lw.q_proj.buffer.handle == lw.k_proj.buffer.handle and
+                    lw.q_proj.buffer.handle == lw.v_proj.buffer.handle and
+                    lw.q_proj.tensor.dtype == .bf16 and lw.k_proj.tensor.dtype == .bf16 and lw.v_proj.tensor.dtype == .bf16 and
+                    H % 64 == 0 and q_dim % 16 == 0 and kv_dim % 16 == 0 and self.off_conv_x % 4 == 0 and H % 4 == 0 and
+                    lw.q_proj.tensor.offset % 16 == 0 and lw.k_proj.tensor.offset % 16 == 0 and lw.v_proj.tensor.offset % 16 == 0 and
+                    self.off_q % 4 == 0 and self.off_k % 4 == 0 and self.off_v % 4 == 0 and q_dim % 4 == 0 and kv_dim % 4 == 0;
+                if (can_multi_qkv) {
+                    var mx: gpu.ParamsX = .{
+                        .p = .{ .rows = B, .row0 = 0, .x = self.off_conv_x, .xs = H, .n = H },
+                        .count = 3,
+                    };
+                    mx.mat[0] = .{ .w = lw.q_proj.tensor.offset, .m = q_dim, .y = self.off_q, .ys = q_dim };
+                    mx.mat[1] = .{ .w = lw.k_proj.tensor.offset, .m = kv_dim, .y = self.off_k, .ys = kv_dim };
+                    mx.mat[2] = .{ .w = lw.v_proj.tensor.offset, .m = kv_dim, .y = self.off_v, .ys = kv_dim };
+                    const total_tiles: usize = @as(usize, q_dim / 16) + 2 * @as(usize, kv_dim / 16);
+                    try gpu.dispatch(ctx, "df_multi_bf16_mma_m8n16_direct", &.{ self.arena, lw.q_proj.buffer, self.arena }, &mx, total_tiles * 64, 64);
+                } else {
+                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.q_proj, self.arena, self.off_q, q_dim, B, q_dim, H, false, false, false);
+                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.k_proj, self.arena, self.off_k, kv_dim, B, kv_dim, H, false, false, false);
+                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.v_proj, self.arena, self.off_v, kv_dim, B, kv_dim, H, false, false, false);
+                }
             }
 
             if (D == 128 and q_dim % 4 == 0 and kv_dim % 4 == 0 and self.off_q % 4 == 0 and self.off_k % 4 == 0 and fastWeightAligned(lw.q_norm) and fastWeightAligned(lw.k_norm)) {
@@ -1062,13 +1311,28 @@ pub const Draft = struct {
                 .every = self.off_att,
                 .pad_k = q_dim,
             };
-            if (can_gqa4) {
+            const min_ctx_start: u32 = if (self.cfg.sliding_window != 0 and self.ctx_pos + 1 > self.cfg.sliding_window)
+                self.ctx_pos + 1 - self.cfg.sliding_window
+            else
+                0;
+            const span = (self.ctx_pos - min_ctx_start) + B;
+            if (can_gqa4 and B <= 8 and span >= 256) {
+                const num_tiles = (span + 15) / 16;
+                const stripes = @min(@as(u32, 16), @max(@as(u32, 1), num_tiles));
+                att_p.taps = stripes;
+                try gpu.dispatch(ctx, "df_attention_gqa4_mma_keys", &.{ self.arena, k_ring, v_ring, self.att_partials }, &att_p, @as(usize, Hkv) * stripes * 128, 128);
+                try gpu.dispatch(ctx, "df_attention_gqa4_mma_merge", &.{ self.arena, self.att_partials }, &att_p, @as(usize, B) * Hq * 32, 128);
+            } else if (can_gqa4) {
                 try gpu.dispatch(ctx, "df_attention_gqa4", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hkv * 256, 256);
             } else {
                 try gpu.dispatch(ctx, "df_attention", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hq * 256, 256);
             }
 
-            try self.dispatchLinear(ctx, self.arena, self.off_att, q_dim, lw.o_proj, self.arena, self.off_proj, H, B, H, q_dim, false, false, false);
+            if (has_q and q_dim % 128 == 0 and H % 16 == 0 and self.off_att % 4 == 0 and self.off_proj % 4 == 0) {
+                try self.dispatchQuantLinear(ctx, self.arena, self.off_att, q_dim, self.quant_layers.?[li].o_proj, self.arena, self.off_proj, H, B, false, false);
+            } else {
+                try self.dispatchLinear(ctx, self.arena, self.off_att, q_dim, lw.o_proj, self.arena, self.off_proj, H, B, H, q_dim, false, false, false);
+            }
             var ac1: gpu.Params = .{
                 .rows = B,
                 .row0 = 0,
@@ -1120,37 +1384,53 @@ pub const Draft = struct {
                 try gpu.dispatch(ctx, "df_grouped_dyn_conv", &.{ self.arena, lw.mlp_conv_base.buffer }, &mc0, @as(usize, B) * H, 256);
             }
 
-            const gate_rows: u32 = @intCast(lw.gate_proj.tensor.shape[0]);
-            const up_rows: u32 = @intCast(lw.up_proj.tensor.shape[0]);
-            const pad16_I: u32 = ((I + 15) / 16) * 16;
-            const can_fused_glu = B <= 8 and
-                lw.gate_proj.buffer.handle == lw.up_proj.buffer.handle and
-                lw.gate_proj.tensor.dtype == .bf16 and lw.up_proj.tensor.dtype == .bf16 and
-                (I % 16 == 0 or (gate_rows >= pad16_I and up_rows >= pad16_I)) and
-                H % 64 == 0 and lw.gate_proj.tensor.offset % 16 == 0 and lw.up_proj.tensor.offset % 16 == 0 and
-                self.off_conv_x % 4 == 0 and H % 4 == 0;
-            if (can_fused_glu) {
-                var gu_p: gpu.Params = .{
-                    .w = lw.gate_proj.tensor.offset,
-                    .s = lw.up_proj.tensor.offset,
-                    .dtype = @backingInt(lw.gate_proj.tensor.dtype),
-                    .rows = B,
-                    .row0 = 0,
-                    .x = self.off_conv_x,
-                    .xs = H,
-                    .y = self.off_gate,
-                    .ys = I,
-                    .n = H,
-                    .m = I,
+            const use_q_glu = has_q and I % 16 == 0 and H % 128 == 0 and self.off_conv_x % 4 == 0 and H % 4 == 0;
+            if (use_q_glu) {
+                const lq = self.quant_layers.?[li];
+                var mx: gpu.ParamsX = .{
+                    .p = .{ .rows = B, .row0 = 0, .x = self.off_conv_x, .xs = H, .n = H },
+                    .count = 2,
                 };
-                try gpu.dispatch(ctx, "df_bf16_gate_up_swiglu_mma", &.{ self.arena, lw.gate_proj.buffer, self.arena }, &gu_p, ((@as(usize, I) + 15) / 16) * 64, 64);
+                mx.mat[0] = .{ .w = lq.gate_proj.q_off, .s = lq.gate_proj.s_off, .m = I, .y = self.off_gate, .ys = I };
+                mx.mat[1] = .{ .w = lq.up_proj.q_off, .s = lq.up_proj.s_off, .m = I, .y = self.off_up, .ys = I };
+                try gpu.dispatch(ctx, if (lq.gate_proj.is_q8) "df_q8_gate_up_swiglu_mma" else "df_q4_gate_up_swiglu_mma", &.{ self.arena, self.q_buf.?, self.s_buf.?, self.arena }, &mx, ((@as(usize, I) + 15) / 16) * 64, 64);
             } else {
-                try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.gate_proj, self.arena, self.off_gate, I, B, I, H, false, false, false);
-                try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.up_proj, self.arena, self.off_up, I, B, I, H, false, false, false);
-                var sg_p: gpu.Params = .{ .rows = B, .n = I, .x = self.off_gate, .xs = I, .y = self.off_up, .ys = I, .z = self.off_gate, .zs = I };
-                try gpu.dispatch(ctx, "df_swiglu_mul", &.{self.arena}, &sg_p, @as(usize, B) * I, 256);
+                const gate_rows: u32 = @intCast(lw.gate_proj.tensor.shape[0]);
+                const up_rows: u32 = @intCast(lw.up_proj.tensor.shape[0]);
+                const pad16_I: u32 = ((I + 15) / 16) * 16;
+                const can_fused_glu = B <= 8 and
+                    lw.gate_proj.buffer.handle == lw.up_proj.buffer.handle and
+                    lw.gate_proj.tensor.dtype == .bf16 and lw.up_proj.tensor.dtype == .bf16 and
+                    (I % 16 == 0 or (gate_rows >= pad16_I and up_rows >= pad16_I)) and
+                    H % 64 == 0 and lw.gate_proj.tensor.offset % 16 == 0 and lw.up_proj.tensor.offset % 16 == 0 and
+                    self.off_conv_x % 4 == 0 and H % 4 == 0;
+                if (can_fused_glu) {
+                    var gu_p: gpu.Params = .{
+                        .w = lw.gate_proj.tensor.offset,
+                        .s = lw.up_proj.tensor.offset,
+                        .dtype = @backingInt(lw.gate_proj.tensor.dtype),
+                        .rows = B,
+                        .row0 = 0,
+                        .x = self.off_conv_x,
+                        .xs = H,
+                        .y = self.off_gate,
+                        .ys = I,
+                        .n = H,
+                        .m = I,
+                    };
+                    try gpu.dispatch(ctx, "df_bf16_gate_up_swiglu_mma", &.{ self.arena, lw.gate_proj.buffer, self.arena }, &gu_p, ((@as(usize, I) + 15) / 16) * 64, 64);
+                } else {
+                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.gate_proj, self.arena, self.off_gate, I, B, I, H, false, false, false);
+                    try self.dispatchLinear(ctx, self.arena, self.off_conv_x, H, lw.up_proj, self.arena, self.off_up, I, B, I, H, false, false, false);
+                    var sg_p: gpu.Params = .{ .rows = B, .n = I, .x = self.off_gate, .xs = I, .y = self.off_up, .ys = I, .z = self.off_gate, .zs = I };
+                    try gpu.dispatch(ctx, "df_swiglu_mul", &.{self.arena}, &sg_p, @as(usize, B) * I, 256);
+                }
             }
-            try self.dispatchLinear(ctx, self.arena, self.off_gate, I, lw.down_proj, self.arena, self.off_proj, H, B, H, I, false, false, false);
+            if (has_q and I % 128 == 0 and H % 16 == 0 and self.off_gate % 4 == 0 and self.off_proj % 4 == 0) {
+                try self.dispatchQuantLinear(ctx, self.arena, self.off_gate, I, self.quant_layers.?[li].down_proj, self.arena, self.off_proj, H, B, false, false);
+            } else {
+                try self.dispatchLinear(ctx, self.arena, self.off_gate, I, lw.down_proj, self.arena, self.off_proj, H, B, H, I, false, false, false);
+            }
 
             var mc1: gpu.Params = .{
                 .rows = B,
@@ -1180,7 +1460,11 @@ pub const Draft = struct {
 
         // Proposal rows [1 .. B-1] (logits_start = 1).
         try dispatchNorm(ctx, self.arena, self.norm, self.off_hidden + H, H, self.off_norm, H, P, 1, H, self.cfg.rms_norm_eps, false);
-        try self.dispatchLinear(ctx, self.arena, self.off_norm, H, self.unembed, self.arena, self.off_logits, self.valid_vocab, P, self.valid_vocab, H, false, false, false);
+        if (P <= 8 and self.unembed_q != null and self.q_buf != null and self.s_buf != null and H % 128 == 0 and self.off_norm % 4 == 0) {
+            try self.dispatchQuantLinear(ctx, self.arena, self.off_norm, H, self.unembed_q.?, self.arena, self.off_logits, self.valid_vocab, P, false, false);
+        } else {
+            try self.dispatchLinear(ctx, self.arena, self.off_norm, H, self.unembed, self.arena, self.off_logits, self.valid_vocab, P, self.valid_vocab, H, false, false, false);
+        }
         // Disjoint output (`off_hsel` vs `off_logits`) reading same immutable `off_norm`.
         try self.dispatchLinear(ctx, self.arena, self.off_norm, H, self.sel_hidden_proj, self.arena, self.off_hsel, self.cfg.selector_rank, P, self.cfg.selector_rank, H, false, false, true);
 

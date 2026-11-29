@@ -112,7 +112,7 @@ pub const Engine = struct {
     steps: []plan.Step,
     independent_launches: ?[]bool = null,
     /// Kept only across adjacent expert operations, with no intervening writes.
-    expert_routes: ?struct { off: u32, stride: u32, row0: u32, rows: u32, experts: u32, top_k: u32, compact: bool } = null,
+    expert_routes: ?struct { off: u32, stride: u32, row0: u32, rows: u32, experts: u32, top_k: u32, compact: bool, pair_tiles: bool = false } = null,
     /// Packed BF16 intermediate written by expert_gate_up for immediately following expert_down.
     expert_up_bf16: ?struct { x_off: u32, x_stride: u32, r_off: u32, r_stride: u32, row0: u32, rows: u32, experts: u32, top_k: u32 } = null,
     expert_bf16_out: bool = false,
@@ -162,6 +162,8 @@ pub const Engine = struct {
     // ---- prefill-mlx ----
     /// Split-K partial sums of the MLX-arithmetic linears; null unless knobs.mlx_linear.
     splitk: ?metal.Buffer = null,
+    /// Split-K partial sums for hardware BF16 MMA verify linears; null unless knobs.bf16_verify_mma.
+    splitk_mma: ?metal.Buffer = null,
     // ---- decode climb 2 ----
     /// Knob d2_gate: gate words (0: gen << 20 | token, 1: stale-generation flag,
     /// 2: gate spins), the next generation, and the position whose forward is
@@ -440,6 +442,8 @@ pub const Engine = struct {
         errdefer if (partials) |b| b.deinit();
         const splitk: ?metal.Buffer = if (knobs.mlx_linear) try ctx.alloc(mlx_splitk_words) else null;
         errdefer if (splitk) |b| b.deinit();
+        const splitk_mma: ?metal.Buffer = if (knobs.bf16_verify_mma) try ctx.alloc(8 * 8 * 4096) else null;
+        errdefer if (splitk_mma) |b| b.deinit();
         // decode climb 2 (knob d2_gate): the packed token word needs vocab <= d2_max_vocab.
         const d2_gate_buf: ?metal.Buffer = if (knobs.d2_gate and program.meta.vocab <= inkling_plan.d2_max_vocab and d2GateSafe(program, batch, context)) try ctx.alloc(16) else null;
         errdefer if (d2_gate_buf) |b| b.deinit();
@@ -550,7 +554,9 @@ pub const Engine = struct {
                         halves[id] = buf;
                     };
                     const visible = if (a.window == 0) context else @min(context, a.window);
-                    part_words = @max(part_words, @as(usize, a.heads) * 130 * @min(max_stripe_parts, maxStripeParts(visible, knobs.relative_long_fast)));
+                    const base_parts = maxStripeParts(visible, knobs.relative_long_fast);
+                    const mma_parts: u32 = if (knobs.relative_long_fast and knobs.relative_tile_prefill) @min(@as(u32, 64), (visible + 15) / 16) else 0;
+                    part_words = @max(part_words, @as(usize, a.heads) * 130 * @min(max_stripe_parts, @max(base_parts, mma_parts)));
                 },
                 else => {},
             };
@@ -845,6 +851,7 @@ pub const Engine = struct {
             .scores_stride = scores_stride,
             .partials = partials,
             .splitk = splitk,
+            .splitk_mma = splitk_mma,
             .d2_gate_buf = d2_gate_buf,
             .x2prep = x2prep,
             .x2att = x2att,
@@ -901,6 +908,7 @@ pub const Engine = struct {
         if (self.scores) |b| b.deinit();
         if (self.partials) |b| b.deinit();
         if (self.splitk) |b| b.deinit();
+        if (self.splitk_mma) |b| b.deinit();
         if (self.x2prep) |b| b.deinit();
         if (self.x2att) |bs| for (bs) |b| b.deinit();
         if (self.expert_tiles) |bs| for (bs) |b| b.deinit();
@@ -1148,6 +1156,7 @@ pub const Engine = struct {
             {
                 const allow_concurrent = T == 1 or switch (step) {
                     .op, .bf16_cast, .add_norm, .depth_norm, .controller_depth_norms => true,
+                    .controller_merge, .bf16_projections, .inkling_conv => T <= 8,
                     else => false,
                 };
                 if (trace == null and self.tap == null) if (self.independent_launches) |v| {
@@ -1541,8 +1550,8 @@ pub const Engine = struct {
         return names[idx];
     }
 
-    fn expertGroupedKernel(down: bool, nvfp4: bool, bf16_io: bool, lut: bool) [:0]const u8 {
-        const names = [_][:0]const u8{
+    fn expertGroupedKernel(down: bool, nvfp4: bool, bf16_io: bool, lut: bool, pair_tiles: bool) [:0]const u8 {
+        const standard = [_][:0]const u8{
             "mk_expert_grouped_up_mx",
             "mk_expert_grouped_down_mx",
             "mk_expert_grouped_up_nv16",
@@ -1560,11 +1569,29 @@ pub const Engine = struct {
             "mk_expert_grouped_up_nv16_lut_bf16",
             "mk_expert_grouped_down_nv8_lut_bf16",
         };
+        const paired = [_][:0]const u8{
+            "mk_expert_grouped_up_mx_pair",
+            "mk_expert_grouped_down_mx_pair",
+            "mk_expert_grouped_up_nv16_pair",
+            "mk_expert_grouped_down_nv8_pair",
+            "mk_expert_grouped_up_mx_pair_bf16",
+            "mk_expert_grouped_down_mx_pair_bf16",
+            "mk_expert_grouped_up_nv16_pair_bf16",
+            "mk_expert_grouped_down_nv8_pair_bf16",
+            "mk_expert_grouped_up_mx_pair_lut",
+            "mk_expert_grouped_down_mx_pair_lut",
+            "mk_expert_grouped_up_nv16_pair_lut",
+            "mk_expert_grouped_down_nv8_pair_lut",
+            "mk_expert_grouped_up_mx_pair_lut_bf16",
+            "mk_expert_grouped_down_mx_pair_lut_bf16",
+            "mk_expert_grouped_up_nv16_pair_lut_bf16",
+            "mk_expert_grouped_down_nv8_pair_lut_bf16",
+        };
         const idx: usize = (@as(usize, @intFromBool(down)) << 0) |
             (@as(usize, @intFromBool(nvfp4)) << 1) |
             (@as(usize, @intFromBool(bf16_io)) << 2) |
             (@as(usize, @intFromBool(lut)) << 3);
-        return names[idx];
+        return (if (pair_tiles) paired else standard)[idx];
     }
 
     fn expertVecKernel(comptime base_names: [4][:0]const u8, bf16_io: bool, lut: bool) [:0]const u8 {
@@ -1630,16 +1657,18 @@ pub const Engine = struct {
             (if (!down) p.k % 256 == 0 and p.w % 8 == 0 else p.k % 128 == 0 and (if (p.nvfp4 != 0) p.w % 8 == 0 else p.w % 4 == 0)))
         {
             const tile = self.expert_tiles.?;
-            const key: @TypeOf(self.expert_routes.?) = .{ .off = r.off, .stride = r.stride, .row0 = p.row0, .rows = p.rows, .experts = p.experts, .top_k = p.top_k, .compact = true };
+            const pair_tiles = p.experts >= p.rows * p.top_k;
+            const key: @TypeOf(self.expert_routes.?) = .{ .off = r.off, .stride = r.stride, .row0 = p.row0, .rows = p.rows, .experts = p.experts, .top_k = p.top_k, .compact = true, .pair_tiles = pair_tiles };
             const reusable = if (prev_routes) |prev| std.meta.eql(prev, key) else false;
             if (!reusable) {
-                try gpu.dispatch(self.ctx, "mk_expert_group_tiles", &.{ self.arena, tile[0] }, p, 256, 256);
+                const tb_name: [:0]const u8 = if (pair_tiles) "mk_expert_group_pair_tiles" else "mk_expert_group_tiles";
+                try gpu.dispatch(self.ctx, tb_name, &.{ self.arena, tile[0] }, p, 256, 256);
                 self.ctx.nano_dispatch_flags = null;
             }
             self.expert_routes = key;
             const bf16_io = (if (down) self.expert_bf16_in else self.expert_bf16_out) and
                 p.round_bf16 != 0 and (if (down) p.n % 4 == 0 and p.y % 4 == 0 and p.ys % 4 == 0 else true);
-            const gname = expertGroupedKernel(down, p.nvfp4 != 0, bf16_io, self.knobs.expert_fp_lut);
+            const gname = expertGroupedKernel(down, p.nvfp4 != 0, bf16_io, self.knobs.expert_fp_lut, pair_tiles);
             const max_tiles: usize = inkling_plan.moeMaxTiles(p.experts, p.rows * p.top_k);
             const col_units: usize = if (down) (p.n / 4) else if (p.nvfp4 != 0) (p.n / 4) else (p.n / 2);
             const lanes_per_unit: usize = if (down and p.nvfp4 != 0) 8 else 32;
@@ -1879,6 +1908,28 @@ pub const Engine = struct {
                     } else {
                         try gpu.dispatch(self.ctx, "mk_bf16_mma_m8n16_direct", &.{ w.buffer, self.arena }, &p, ((@as(usize, p.m) + 15) / 16) * 64, 64);
                     }
+                } else if (self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and self.splitk_mma != null and
+                    w.tensor.dtype == .bf16 and w.quant == null and
+                    rows >= 1 and rows <= 8 and l.input_bf16 and p.m >= 512 and p.m <= 4096 and p.n >= 512 and
+                    p.m % 16 == 0 and p.n % 64 == 0 and w.tensor.offset % 16 == 0 and
+                    p.x % 4 == 0 and p.xs % 4 == 0 and p.y % 4 == 0 and p.ys % 4 == 0 and
+                    w.tensor.shape[0] >= ((p.m + 15) / 16) * 16)
+                {
+                    const n_tiles: u32 = p.m / 16;
+                    const k_blocks: u32 = p.n / 64;
+                    const desired: u32 = (384 + n_tiles - 1) / n_tiles;
+                    const max_by_k: u32 = @max(@as(u32, 1), k_blocks / 4);
+                    const splits: u32 = @min(@as(u32, 8), @min(desired, max_by_k));
+                    p.taps = splits;
+                    if (splits == 1) {
+                        try gpu.dispatch(self.ctx, "df_bf16_mma_m8n16_direct", &.{ self.arena, w.buffer, self.arena }, &p, @as(usize, n_tiles) * 64, 64);
+                    } else {
+                        const sbuf = self.splitk_mma.?;
+                        self.ctx.nano_dispatch_flags = null;
+                        try gpu.dispatch(self.ctx, "df_bf16_mma_m8n16_direct", &.{ self.arena, w.buffer, sbuf }, &p, @as(usize, splits) * n_tiles * 64, 64);
+                        try gpu.dispatch(self.ctx, "df_bf16_splitk_reduce", &.{ sbuf, self.arena }, &p, @as(usize, rows) * (p.m / 4), 256);
+                        self.force_barrier = true;
+                    }
                 } else if (self.knobs.bf16_linear_tile and w.tensor.dtype == .bf16 and w.quant == null and p.m % 4 == 0 and p.n % 32 == 0) {
                     const tile = self.knobs.bf16_prefill_tile;
                     const full_tile = tile != 0 and rows % tile == 0;
@@ -1950,6 +2001,7 @@ pub const Engine = struct {
                 const w = self.bound[g.weight];
                 if (w.quant != null or !w.tensor.dtype.isFloat()) return error.InvalidGroupedProjection;
                 if (rows >= 1 and rows <= 8 and (rows == 1 or self.knobs.relative_long_fast) and
+                    !(self.knobs.relative_tile_prefill and self.knobs.relative_long_fast and !self.knobs.lsa) and
                     self.relative_half != null and self.stripe_parts != null and self.bias16 == null and
                     !self.cur_traced and self.cur_out_first == 0 and self.tap == null)
                 if (self.inline_bias_ok) |ok| if (ok[g.out.state]) {
@@ -1977,15 +2029,17 @@ pub const Engine = struct {
                 p.flags = @backingInt(g.round);
                 // Only distances at or below the last query position can be read.
                 p.taps = if (g.causal_prefix) @min(p.m, self.position + row0 + rows) else p.m;
-                if (self.knobs.bf16_prefill_tile != 0 and rows % 4 == 0 and p.dim == 16 and w.tensor.dtype == .bf16 and p.w % 2 == 0) {
+                if (self.knobs.relative_bias_d8 and rows % 2 == 0 and p.dim == 16 and w.tensor.dtype == .bf16 and p.m % 8 == 0 and p.w % 2 == 0) {
                     // knobs.relative_bias16: a chunk's bias for the staged tiles, as 16-bit words.
+                    const pack16 = if (self.bias16_ok) |ok| self.knobs.bf16_prefill_tile != 0 and rows % 4 == 0 and ok[g.out.state] and g.causal_prefix and g.round == .bf16 and rows >= min_tile_rows and self.tap == null else false;
+                    if (pack16) self.bias16 = .{ .state = g.out.state, .row0 = row0, .rows = rows };
+                    try gpu.dispatch(self.ctx, if (pack16) "mk_grouped_project_bf16d8_pack" else "mk_grouped_project_bf16d8", &.{ self.arena, w.buffer }, &p, @as(usize, rows / 2) * g.groups * ((p.taps + 7) / 8), 256);
+                } else if (self.knobs.bf16_prefill_tile != 0 and rows % 4 == 0 and p.dim == 16 and w.tensor.dtype == .bf16 and p.w % 2 == 0) {
                     const pack16 = if (self.bias16_ok) |ok| ok[g.out.state] and g.causal_prefix and g.round == .bf16 and rows >= min_tile_rows and self.tap == null else false;
                     if (pack16) self.bias16 = .{ .state = g.out.state, .row0 = row0, .rows = rows };
-                    if (self.knobs.relative_bias_d8 and p.m % 8 == 0) {
-                        try gpu.dispatch(self.ctx, if (pack16) "mk_grouped_project_bf16d8_pack" else "mk_grouped_project_bf16d8", &.{ self.arena, w.buffer }, &p, @as(usize, rows / 2) * g.groups * ((p.taps + 7) / 8), 256);
-                    } else try gpu.dispatch(self.ctx, if (pack16) "mk_grouped_project_bf16x4_pack" else "mk_grouped_project_bf16x4", &.{ self.arena, w.buffer }, &p, @as(usize, rows / 4) * g.groups * p.taps, 256);
-                } else if (self.knobs.relative_bias_decode and rows == 1 and p.dim == 16 and w.tensor.dtype == .bf16 and p.m % 8 == 0 and p.w % 2 == 0) {
-                    const total_threads = @as(usize, g.groups) * ((p.taps + 7) / 8);
+                    try gpu.dispatch(self.ctx, if (pack16) "mk_grouped_project_bf16x4_pack" else "mk_grouped_project_bf16x4", &.{ self.arena, w.buffer }, &p, @as(usize, rows / 4) * g.groups * p.taps, 256);
+                } else if (self.knobs.relative_bias_decode and rows >= 1 and p.dim == 16 and w.tensor.dtype == .bf16 and p.m % 8 == 0 and p.w % 2 == 0) {
+                    const total_threads = @as(usize, rows) * g.groups * ((p.taps + 7) / 8);
                     try gpu.dispatch(self.ctx, "mk_grouped_project_bf16d8_row1", &.{ self.arena, w.buffer }, &p, total_threads, @min(total_threads, 128));
                 } else
                     try gpu.dispatch(self.ctx, "mk_grouped_project", &.{ self.arena, w.buffer }, &p, @as(usize, rows) * g.groups * p.taps, 256);
@@ -2295,9 +2349,11 @@ pub const Engine = struct {
                     (self.knobs.expert_nvfp4_fast or self.knobs.expert_block_m64n64) and r.experts <= 128 and r.top_k <= 8)
                 {
                     const tile = self.expert_tiles.?;
+                    const pair_tiles = self.knobs.expert_nvfp4_fast and r.experts >= rows * r.top_k;
+                    const rk_name: [:0]const u8 = if (pair_tiles) "mk_route_topk_pair_tiles" else "mk_route_topk_group_tiles";
                     self.ctx.nano_dispatch_flags = null;
-                    try gpu.dispatch(self.ctx, "mk_route_topk_group_tiles", &.{ self.arena, correction.buffer, tile[0] }, &p, 256, 256);
-                    self.expert_routes = .{ .off = o.off, .stride = o.stride, .row0 = row0, .rows = rows, .experts = r.experts, .top_k = r.top_k, .compact = true };
+                    try gpu.dispatch(self.ctx, rk_name, &.{ self.arena, correction.buffer, tile[0] }, &p, 256, 256);
+                    self.expert_routes = .{ .off = o.off, .stride = o.stride, .row0 = row0, .rows = rows, .experts = r.experts, .top_k = r.top_k, .compact = true, .pair_tiles = pair_tiles };
                 } else {
                     try gpu.dispatch(self.ctx, "mk_route_topk", &.{ self.arena, correction.buffer }, &p, @as(usize, rows) * 32, 256);
                 }
@@ -3052,6 +3108,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             var mp = p;
             if (try encodeControllerMerge(self, ops, i, rows, &mp)) return;
             self.ctx.nano_dispatch_flags = null;
+            self.force_barrier = true;
             for (0..3) |k| try self.encode(ops[i + k], row0, rows);
         },
         .controller_merge_norm => |cmn| {
@@ -3060,6 +3117,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 var mp = p;
                 const fused_merge = if (self.knobs.fuse_controller_merge) try encodeControllerMerge(self, ops, ops_base, rows, &mp) else false;
                 self.ctx.nano_dispatch_flags = null;
+                self.force_barrier = true;
                 if (!fused_merge) {
                     for (0..3) |k| try self.encode(ops[ops_base + k], row0, rows);
                 }
@@ -3067,6 +3125,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 return;
             }
             self.ctx.nano_dispatch_flags = null;
+            self.force_barrier = true;
             try self.encode(ops[ops_base], row0, rows);
             try self.encode(ops[ops_base + 1], row0, rows);
             const m = ops[ops_base + 2].inkling_message_merge;
@@ -3113,18 +3172,25 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             x.p.n = l0.x.width;
             if (xin.off % 4 != 0 or xin.stride % 4 != 0 or x.p.n % 128 != 0) aligned = false;
             var wide8 = aligned and self.knobs.bf16_decode_wide and x.p.n % 256 == 0;
+            var mma_ok = rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
+                x.p.n % 64 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0;
+            var mma_tiles: usize = 0;
             for (0..m.count) |k| {
                 const l = ops[cursor].linear;
                 const w = self.bound[l.w];
                 const out = self.words(l.out);
                 if (w.tensor.dtype != .bf16 or w.quant != null or w.tensor.offset % 8 != 0 or l.out.width % 4 != 0) aligned = false;
                 if (w.tensor.offset % 16 != 0) wide8 = false;
+                if (!l.input_bf16 or w.tensor.dtype != .bf16 or w.quant != null or w.tensor.offset % 16 != 0 or l.out.width % 8 != 0) mma_ok = false;
+                mma_tiles += (l.out.width + 15) / 16;
                 x.mat[k] = .{ .w = w.tensor.offset, .m = l.out.width, .y = out.off, .ys = out.stride };
                 simds += l.out.width / 4;
                 const rounded = ((m.round_mask >> @intCast(k)) & 1) != 0;
                 cursor += if (rounded) @as(u32, 2) else 1;
             }
-            if (aligned and (self.knobs.bf16_decode_vec or wide8)) {
+            if (mma_ok) {
+                try gpu.dispatch(self.ctx, "mk_multi_bf16_mma_m8n16_direct", &.{ w0.buffer, self.arena }, &x, mma_tiles * 64, 64);
+            } else if (aligned and (self.knobs.bf16_decode_vec or wide8)) {
                 const kname: [:0]const u8 = if (rows == 1)
                     (if (wide8) "mk_multi_bf16_4x1_vec8" else "mk_multi_bf16_4x1_vec")
                 else if (wide8)
@@ -3135,6 +3201,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, threads, self.knobs.linear_group);
             } else {
                 self.ctx.nano_dispatch_flags = null;
+                self.force_barrier = true;
                 cursor = m.first;
                 for (0..m.count) |k| {
                     const rounded = ((m.round_mask >> @intCast(k)) & 1) != 0;
@@ -3387,6 +3454,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 try gpu.dispatch(self.ctx, kname, &.{ self.caches[c.src].?, w.buffer, self.arena }, &p, @as(usize, rows) * p.n, 256);
             } else {
                 self.ctx.nano_dispatch_flags = null;
+                self.force_barrier = true;
                 try self.encode(ops[i], row0, rows);
                 try self.encode(ops[i + 1], row0, rows);
             }
@@ -3576,38 +3644,78 @@ fn encodeRelativeStriped(self: *Engine, a: @FieldType(ir.Op, "relative_attention
     if (p.rows == 0 or p.rows > 8 or p.rows > self.batch) return false;
     const fast = self.knobs.relative_long_fast;
     if (p.rows > 1 and !fast) return false;
-    p.taps = if (p.rows == 1) Engine.stripeParts(visible, fast) else blk: {
-        var max_taps: u32 = 1;
-        var r_i: u32 = 0;
-        while (r_i < p.rows) : (r_i += 1) {
-            const pos_r = self.position + p.row0 + r_i;
-            const vis_r = if (a.window == 0) pos_r + 1 else @min(pos_r + 1, a.window);
-            max_taps = @max(max_taps, Engine.stripeParts(vis_r, fast));
-        }
-        break :blk max_taps;
-    };
-    if (p.taps > Engine.max_stripe_parts) return false;
-    const parts = self.stripe_parts.?;
+    const parts = self.stripe_parts orelse return false;
     if (gate_view != null and !fast) return false;
+    var use_mma = false;
+    var taps: u32 = 0;
+    if (fast and self.knobs.relative_tile_prefill and p.capacity >= Engine.mirror_pad) {
+        const max_rows = @min(self.batch, 8);
+        const cap_parts_fixed: u32 = @intCast(@min(@as(usize, Engine.max_stripe_parts), parts.floats().len / (@as(usize, max_rows) * a.heads * 130)));
+        if (cap_parts_fixed > 0) {
+            const stripe_span: u32 = if (cap_parts_fixed == 1)
+                self.context
+            else if (a.window == 0)
+                @max(@as(u32, 32), (((self.context + cap_parts_fixed - 1) / cap_parts_fixed) + 31) & ~@as(u32, 31))
+            else
+                @max(@as(u32, 32), ((((a.window + 7) + (cap_parts_fixed - 1) - 1) / (cap_parts_fixed - 1)) + 31) & ~@as(u32, 31));
+            const pos0 = self.position + p.row0;
+            const pos_last = pos0 + p.rows - 1;
+            const vis0: u32 = if (a.window == 0) pos0 + 1 else @min(pos0 + 1, a.window);
+            const first_min: u32 = pos0 + 1 - vis0;
+            const block_start: u32 = (first_min / stripe_span) * stripe_span;
+            const fixed_taps: u32 = ((pos_last + 1) - block_start + stripe_span - 1) / stripe_span;
+            if (fixed_taps <= cap_parts_fixed) {
+                use_mma = true;
+                taps = fixed_taps;
+                p.rot = block_start;
+                p.kind = stripe_span;
+            }
+        }
+    }
+    if (!use_mma) {
+        if (p.rows > 1 and !fast) return false;
+        taps = if (p.rows == 1) Engine.stripeParts(visible, fast) else blk: {
+            var max_taps: u32 = 1;
+            var r_i: u32 = 0;
+            while (r_i < p.rows) : (r_i += 1) {
+                const pos_r = self.position + p.row0 + r_i;
+                const vis_r = if (a.window == 0) pos_r + 1 else @min(pos_r + 1, a.window);
+                max_taps = @max(max_taps, Engine.stripeParts(vis_r, fast));
+            }
+            break :blk max_taps;
+        };
+        if (taps > Engine.max_stripe_parts) return false;
+    }
     const inline_bias: @FieldType(Engine, "inline_bias") = if (self.inline_bias) |ib| blk: {
         if (ib.state == a.bias.state and ib.row0 == p.row0 and ib.rows == p.rows) {
+            if (!fast) return false;
             self.inline_bias = null;
             break :blk ib;
         }
         break :blk null;
     } else null;
-    if (inline_bias != null and !fast) return false;
-    const keys_kernel: [:0]const u8 = if (inline_bias != null) "mk_relative_long_keys_inline_fast" else if (fast) "mk_relative_long_keys_fast" else "mk_relative_long_keys";
-    const threads: usize = if (fast) 256 else Engine.stripe_threads;
+    p.taps = taps;
+    if (use_mma) p.flags |= gpu.flag_fixed_taps;
     const rows_u: usize = @as(usize, p.rows);
+    const threads: usize = if (use_mma) 96 else if (fast) 256 else Engine.stripe_threads;
+    const keys_kernel: [:0]const u8 = if (use_mma)
+        (if (inline_bias != null) "mk_relative_mma_keys_inline" else "mk_relative_mma_keys")
+    else if (inline_bias != null)
+        "mk_relative_long_keys_inline_fast"
+    else if (fast)
+        "mk_relative_long_keys_fast"
+    else
+        "mk_relative_long_keys";
+    const grid_rows: usize = if (use_mma) 1 else rows_u;
     if (inline_bias) |ib| {
         p.z = ib.r_off;
         p.zs = ib.r_stride;
         p.w = ib.w_off;
-        try gpu.dispatch(self.ctx, keys_kernel, &.{ self.arena, half_keys, hs[a.values].?, parts, ib.w_buf }, p, rows_u * @as(usize, a.kv_heads) * p.taps * threads, threads);
+        try gpu.dispatch(self.ctx, keys_kernel, &.{ self.arena, half_keys, hs[a.values].?, parts, ib.w_buf }, p, grid_rows * @as(usize, a.kv_heads) * p.taps * threads, threads);
     } else {
-        try gpu.dispatch(self.ctx, keys_kernel, &.{ self.arena, half_keys, hs[a.values].?, parts }, p, rows_u * @as(usize, a.kv_heads) * p.taps * threads, threads);
+        try gpu.dispatch(self.ctx, keys_kernel, &.{ self.arena, half_keys, hs[a.values].?, parts }, p, grid_rows * @as(usize, a.kv_heads) * p.taps * threads, threads);
     }
+    self.ctx.nano_dispatch_flags = null;
     const o = self.words(out_view);
     p.y = o.off;
     p.ys = o.stride;

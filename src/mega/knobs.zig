@@ -74,6 +74,8 @@ pub const Knobs = struct {
     d2_spin: bool = false,
     /// Enable AngelSpec D-cut adaptive verification depth truncation when drafting.
     dflash_dcut: bool = false,
+    /// Draft-only GPU on-load quantization for DFlash2 (0 = bf16, 1 = q8, 2 = q4, 3 = q4 layers + q8 head).
+    dflash_quant: u32 = 0,
     /// Fold an in-place BF16 cast into its producer without changing arithmetic.
     fuse_bf16_cast: bool = false,
     /// Inkling's short convolutions step the ring slot from tap to tap
@@ -316,6 +318,7 @@ pub const Knobs = struct {
         if (self.mm_group == 0 or self.mm_group % 32 != 0 or self.mm_group > 1024) return error.InvalidMmGroup;
         if (self.decode_attention != 0 and self.decode_attention != 2 and self.decode_attention != 3) return error.InvalidDecodeAttention;
         if (self.decode_argmax > 1) return error.InvalidDecodeArgmax;
+        if (self.dflash_quant > 3) return error.InvalidDflashQuant;
         if (self.lsa_budget < 4 or self.lsa_budget > 16384 or self.lsa_budget % 4 != 0) return error.InvalidLsaBudget;
         if (self.lsa_window > 65536 or self.lsa_window % 4 != 0) return error.InvalidLsaWindow;
         if (self.lsa_coarse_threshold != 0 and (self.lsa_coarse_threshold < 16 or self.lsa_coarse_threshold % 16 != 0)) return error.InvalidLsaCoarseThreshold;
