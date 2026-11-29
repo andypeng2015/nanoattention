@@ -3899,6 +3899,146 @@ test "dflash2 kernels match f64 CPU reference" {
             try testing.expectEqual(@as(f32, -999.0), yf[rows * m]);
         }
     }
+
+    // 7. mk_bf16_mma_m8n8_intg_splitk: accuracy vs reference and 0-ULP rows=1 vs rows=7,8 parity.
+    for ([_]struct { m: u32, n: u32, check_cpu: bool }{
+        .{ .m = 576, .n = 256, .check_cpu = true },
+        .{ .m = 1024, .n = 2304, .check_cpu = false },
+        .{ .m = 2304, .n = 3072, .check_cpu = false },
+    }) |shape| {
+        const m = shape.m;
+        const k = shape.n;
+        const max_rows: u32 = 8;
+        const xs: u32 = k + 4;
+        const ys: u32 = m + 3;
+        const x_buf = try ctx.alloc((max_rows + 2) * xs);
+        defer x_buf.deinit();
+        const w_buf = try ctx.alloc((m * k + 1) / 2 + 4);
+        defer w_buf.deinit();
+        const y_batch = try ctx.alloc((max_rows + 2) * ys);
+        defer y_batch.deinit();
+        const y_one = try ctx.alloc((max_rows + 2) * ys);
+        defer y_one.deinit();
+
+        const xf = x_buf.floats();
+        for (xf) |*v| v.* = rand.floatNorm(f32);
+        const w_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(w_buf.floats()));
+        for (0..@as(usize, m) * k) |idx| w_u16[idx] = bf16(rand.floatNorm(f32) * 0.25);
+
+        for ([_]u32{ 7, 8 }) |rows| {
+            const row0: u32 = if (rows == 7) 1 else 0;
+            @memset(y_batch.floats(), -999.0);
+            @memset(y_one.floats(), -999.0);
+            var pb: gpu.Params = .{ .w = 0, .dtype = 2, .rows = rows, .row0 = row0, .x = 0, .xs = xs, .y = 0, .ys = ys, .n = k, .m = m, .flags = gpu.flag_round_out };
+            try gpu.dispatch(ctx, "mk_bf16_mma_m8n8_intg_splitk", &.{ x_buf, w_buf, y_batch }, &pb, @as(usize, m / 8) * 128, 128);
+            for (0..rows) |r| {
+                var p1 = pb;
+                p1.rows = 1;
+                p1.row0 = row0 + @as(u32, @intCast(r));
+                try gpu.dispatch(ctx, "mk_bf16_mma_m8n8_intg_splitk", &.{ x_buf, w_buf, y_one }, &p1, @as(usize, m / 8) * 128, 128);
+            }
+            try ctx.finish();
+
+            const bu = y_batch.structs(u32);
+            const ou = y_one.structs(u32);
+            for (0..rows) |r| {
+                const rr = row0 + @as(u32, @intCast(r));
+                try testing.expectEqualSlices(u32, ou[rr * ys ..][0..m], bu[rr * ys ..][0..m]);
+            }
+            if (shape.check_cpu) {
+                const yf = y_batch.floats();
+                for (0..rows) |r| {
+                    const rr = row0 + @as(u32, @intCast(r));
+                    for (0..m) |j| {
+                        var ref_sum: f64 = 0;
+                        for (0..k) |kk| {
+                            const xv: f64 = fromBf16(bf16(xf[rr * xs + kk]));
+                            ref_sum += xv * @as(f64, fromBf16(w_u16[j * k + kk]));
+                        }
+                        const ref_val: f64 = fromBf16(bf16(@floatCast(ref_sum)));
+                        try close(ref_val, yf[rr * ys + j], 2e-3);
+                    }
+                }
+            }
+            try testing.expectEqual(@as(f32, -999.0), y_batch.floats()[(row0 + rows) * ys]);
+        }
+    }
+
+    // 8. mk_bf16_controller_merge_mma: accuracy vs mk_bf16_controller_merge and 0-ULP rows=1 vs rows=7,8 parity.
+    {
+        const m: u32 = 256;
+        const n: u32 = 64;
+        const max_rows: u32 = 8;
+        const row0: u32 = 1;
+        const total_r = row0 + max_rows;
+        const xs: u32 = n + 4;
+        const hs: u32 = m + 4;
+        const x_off: u32 = 0;
+        const h_off: u32 = total_r * xs;
+        const msg_off: u32 = h_off + total_r * hs;
+        const ref_off: u32 = msg_off + total_r * hs;
+        const mma_off: u32 = ref_off + total_r * hs;
+        const one_off: u32 = mma_off + total_r * hs;
+        const cm_buf = try ctx.alloc(one_off + total_r * hs);
+        defer cm_buf.deinit();
+        const wf_buf = try ctx.alloc((m * n + 1) / 2 + 8);
+        defer wf_buf.deinit();
+        const wg_buf = try ctx.alloc((m * n + 1) / 2 + 8);
+        defer wg_buf.deinit();
+
+        const af = cm_buf.floats();
+        for (af[x_off..h_off]) |*v| v.* = fromBf16(bf16(rand.floatNorm(f32) * 0.35));
+        for (af[h_off..ref_off]) |*v| v.* = rand.floatNorm(f32) * 0.35;
+        const wf_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(wf_buf.floats()));
+        const wg_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(wg_buf.floats()));
+        for (0..@as(usize, m) * n) |idx| {
+            wf_u16[idx] = bf16(rand.floatNorm(f32) * 0.2);
+            wg_u16[idx] = bf16(rand.floatNorm(f32) * 0.2);
+        }
+
+        for ([_]u32{ 7, 8 }) |rows| {
+            @memset(af[ref_off..], -999.0);
+            var pr: gpu.Params = .{
+                .w = 0,
+                .s = 0,
+                .rows = rows,
+                .row0 = row0,
+                .x = x_off,
+                .xs = xs,
+                .y = h_off,
+                .ys = hs,
+                .z = msg_off,
+                .zs = hs,
+                .every = ref_off,
+                .pad_k = hs,
+                .n = n,
+                .m = m,
+                .flags = gpu.flag_round_bf16,
+            };
+            try gpu.dispatch(ctx, "mk_bf16_controller_merge", &.{ wf_buf, wg_buf, cm_buf }, &pr, @as(usize, rows) * (m / 4) * 32, 128);
+            var pm = pr;
+            pm.every = mma_off;
+            try gpu.dispatch(ctx, "mk_bf16_controller_merge_mma", &.{ wf_buf, wg_buf, cm_buf }, &pm, @as(usize, m / 16) * 64, 64);
+            for (0..rows) |r| {
+                var p1 = pm;
+                p1.rows = 1;
+                p1.row0 = row0 + @as(u32, @intCast(r));
+                p1.every = one_off;
+                try gpu.dispatch(ctx, "mk_bf16_controller_merge_mma", &.{ wf_buf, wg_buf, cm_buf }, &p1, @as(usize, m / 16) * 64, 64);
+            }
+            try ctx.finish();
+
+            const au = cm_buf.structs(u32);
+            for (0..rows) |r| {
+                const rr = row0 + @as(u32, @intCast(r));
+                try testing.expectEqualSlices(u32, au[one_off + rr * hs ..][0..m], au[mma_off + rr * hs ..][0..m]);
+                for (0..m) |j| {
+                    try close(af[ref_off + rr * hs + j], af[mma_off + rr * hs + j], 8e-3);
+                }
+            }
+            try testing.expectEqual(@as(f32, -999.0), af[mma_off + (row0 + rows) * hs]);
+        }
+    }
 }
 
 test "inkling 1xR, 2xR, and splitk_rows bf16 kernels match T=1 kernels bit-for-bit" {
@@ -4069,10 +4209,11 @@ test "grouped MoE and multi-row striped attention match T=1 kernels bit-for-bit"
     const rand = prng.random();
     const inkling_plan = @import("inkling_plan.zig");
 
-    // 1. Grouped NVFP4 + MXFP8 MoE (count=1..8; standard E=16 + pair-tile E=64; round_bf16 = 0 & 1) == 8 single-row T=1 calls bit-for-bit.
-    for ([_]struct { experts: u32, pair: bool }{
-        .{ .experts = 16, .pair = false },
-        .{ .experts = 64, .pair = true },
+    // 1. Grouped NVFP4 + MXFP8 MoE (count=1..8; standard E=16 + pair-tile E=64 + quad-tile E=64; round_bf16 = 0 & 1) == 8 single-row T=1 calls bit-for-bit.
+    for ([_]struct { experts: u32, tile_mode: u8 }{
+        .{ .experts = 16, .tile_mode = 0 },
+        .{ .experts = 64, .tile_mode = 1 },
+        .{ .experts = 64, .tile_mode = 2 },
     }) |cfg| {
         const rows: u32 = 8;
         const row0: u32 = 1;
@@ -4168,24 +4309,34 @@ test "grouped MoE and multi-row striped attention match T=1 kernels bit-for-bit"
                     (if (round_bf16 != 0) "mk_expert_down_nv8_lut_bf16" else "mk_expert_down_nv8_lut")
                 else
                     (if (round_bf16 != 0) "mk_expert_down_mx_lut_bf16" else "mk_expert_down_mx_lut");
-                const upg_k: [:0]const u8 = if (cfg.pair)
-                    (if (nvfp4 != 0)
+                const upg_k: [:0]const u8 = switch (cfg.tile_mode) {
+                    2 => if (nvfp4 != 0)
+                        (if (round_bf16 != 0) "mk_expert_grouped_up_nv16_quad_lut_bf16" else "mk_expert_grouped_up_nv16_quad_lut")
+                    else
+                        (if (round_bf16 != 0) "mk_expert_grouped_up_mx_quad_lut_bf16" else "mk_expert_grouped_up_mx_quad_lut"),
+                    1 => if (nvfp4 != 0)
                         (if (round_bf16 != 0) "mk_expert_grouped_up_nv16_pair_lut_bf16" else "mk_expert_grouped_up_nv16_pair_lut")
                     else
-                        (if (round_bf16 != 0) "mk_expert_grouped_up_mx_pair_lut_bf16" else "mk_expert_grouped_up_mx_pair_lut"))
-                else if (nvfp4 != 0)
-                    (if (round_bf16 != 0) "mk_expert_grouped_up_nv16_lut_bf16" else "mk_expert_grouped_up_nv16_lut")
-                else
-                    (if (round_bf16 != 0) "mk_expert_grouped_up_mx_lut_bf16" else "mk_expert_grouped_up_mx_lut");
-                const dng_k: [:0]const u8 = if (cfg.pair)
-                    (if (nvfp4 != 0)
+                        (if (round_bf16 != 0) "mk_expert_grouped_up_mx_pair_lut_bf16" else "mk_expert_grouped_up_mx_pair_lut"),
+                    else => if (nvfp4 != 0)
+                        (if (round_bf16 != 0) "mk_expert_grouped_up_nv16_lut_bf16" else "mk_expert_grouped_up_nv16_lut")
+                    else
+                        (if (round_bf16 != 0) "mk_expert_grouped_up_mx_lut_bf16" else "mk_expert_grouped_up_mx_lut"),
+                };
+                const dng_k: [:0]const u8 = switch (cfg.tile_mode) {
+                    2 => if (nvfp4 != 0)
+                        (if (round_bf16 != 0) "mk_expert_grouped_down_nv8_quad_lut_bf16" else "mk_expert_grouped_down_nv8_quad_lut")
+                    else
+                        (if (round_bf16 != 0) "mk_expert_grouped_down_mx_quad_lut_bf16" else "mk_expert_grouped_down_mx_quad_lut"),
+                    1 => if (nvfp4 != 0)
                         (if (round_bf16 != 0) "mk_expert_grouped_down_nv8_pair_lut_bf16" else "mk_expert_grouped_down_nv8_pair_lut")
                     else
-                        (if (round_bf16 != 0) "mk_expert_grouped_down_mx_pair_lut_bf16" else "mk_expert_grouped_down_mx_pair_lut"))
-                else if (nvfp4 != 0)
-                    (if (round_bf16 != 0) "mk_expert_grouped_down_nv8_lut_bf16" else "mk_expert_grouped_down_nv8_lut")
-                else
-                    (if (round_bf16 != 0) "mk_expert_grouped_down_mx_lut_bf16" else "mk_expert_grouped_down_mx_lut");
+                        (if (round_bf16 != 0) "mk_expert_grouped_down_mx_pair_lut_bf16" else "mk_expert_grouped_down_mx_pair_lut"),
+                    else => if (nvfp4 != 0)
+                        (if (round_bf16 != 0) "mk_expert_grouped_down_nv8_lut_bf16" else "mk_expert_grouped_down_nv8_lut")
+                    else
+                        (if (round_bf16 != 0) "mk_expert_grouped_down_mx_lut_bf16" else "mk_expert_grouped_down_mx_lut"),
+                };
 
                 for (0..rows) |r| {
                     const rr = row0 + @as(u32, @intCast(r));
@@ -4201,7 +4352,12 @@ test "grouped MoE and multi-row striped attention match T=1 kernels bit-for-bit"
                 }
 
                 var eug: gpu.ExpertParams = .{ .rows = rows, .row0 = row0, .x = x_off, .xs = u_k, .routes = r_off, .rs = 2 * top_k, .y = up_grp_off, .ys = top_k * u_n, .k = u_k, .n = u_n, .experts = experts, .top_k = top_k, .nvfp4 = nvfp4, .round_bf16 = round_bf16, .gate_cap = 20.0, .up_cap = 20.0 };
-                try gpu.dispatch(ctx, if (cfg.pair) "mk_expert_group_pair_tiles" else "mk_expert_group_tiles", &.{ arena, lists }, &eug, 256, 256);
+                const tb_k: [:0]const u8 = switch (cfg.tile_mode) {
+                    2 => "mk_expert_group_quad_tiles",
+                    1 => "mk_expert_group_pair_tiles",
+                    else => "mk_expert_group_tiles",
+                };
+                try gpu.dispatch(ctx, tb_k, &.{ arena, lists }, &eug, 256, 256);
                 const max_tiles: usize = inkling_plan.moeMaxTiles(experts, rows * top_k);
                 const up_units = max_tiles * (if (nvfp4 != 0) (u_n / 4) else (u_n / 2));
                 try gpu.dispatch(ctx, upg_k, &.{ arena, w_up, s_up, amax_up, denom, lists, partial }, &eug, up_units * 32, 128);
@@ -4217,6 +4373,73 @@ test "grouped MoE and multi-row striped attention match T=1 kernels bit-for-bit"
                     const rr = row0 + @as(u32, @intCast(r));
                     try testing.expectEqualSlices(u32, u[out_ref_off + rr * d_n ..][0..d_n], u[out_grp_off + rr * d_n ..][0..d_n]);
                 }
+            }
+        }
+    }
+
+    // 1b. mk_route_topk_quad_tiles matches mk_route_topk + mk_expert_group_quad_tiles bit-for-bit.
+    {
+        const rows: u32 = 8;
+        const row0: u32 = 1;
+        const total_r = row0 + rows;
+        const experts: u32 = 128;
+        const top_k: u32 = 8;
+        const max_tiles = inkling_plan.moeMaxTiles(experts, rows * top_k);
+        const list_words = experts + 3 + rows * top_k + 4 * max_tiles;
+        const lists_ref = try ctx.alloc(list_words);
+        defer lists_ref.deinit();
+        const lists_fused = try ctx.alloc(list_words);
+        defer lists_fused.deinit();
+        const correction = try ctx.alloc(experts);
+        defer correction.deinit();
+        for (correction.floats()) |*v| v.* = rand.floatNorm(f32) * 0.1;
+
+        const out_ref_off: u32 = total_r * experts;
+        const out_fused_off: u32 = out_ref_off + total_r * (2 * top_k);
+        const arena = try ctx.alloc(out_fused_off + total_r * (2 * top_k));
+        defer arena.deinit();
+        const af = arena.floats();
+        @memset(af, 0);
+        for (af[0..out_ref_off]) |*v| v.* = rand.floatNorm(f32);
+
+        const p_ref: gpu.Params = .{ .rows = rows, .row0 = row0, .x = 0, .xs = experts, .y = out_ref_off, .ys = 2 * top_k, .n = experts, .m = top_k, .s = 0, .eps = 1e-20, .scale = 2.0 };
+        var ep_ref: gpu.ExpertParams = .{ .rows = rows, .row0 = row0, .routes = out_ref_off, .rs = 2 * top_k, .experts = experts, .top_k = top_k };
+        const p_fused: gpu.Params = .{ .rows = rows, .row0 = row0, .x = 0, .xs = experts, .y = out_fused_off, .ys = 2 * top_k, .n = experts, .m = top_k, .s = 0, .eps = 1e-20, .scale = 2.0 };
+        try gpu.dispatch(ctx, "mk_route_topk", &.{ arena, correction }, &p_ref, @as(usize, rows) * 32, 256);
+        try gpu.dispatch(ctx, "mk_expert_group_quad_tiles", &.{ arena, lists_ref }, &ep_ref, 256, 256);
+        try gpu.dispatch(ctx, "mk_route_topk_quad_tiles", &.{ arena, correction, lists_fused }, &p_fused, 256, 256);
+        try ctx.finish();
+
+        const au = arena.structs(u32);
+        try testing.expectEqualSlices(u32, au[out_ref_off..][0 .. total_r * 2 * top_k], au[out_fused_off..][0 .. total_r * 2 * top_k]);
+        const lr = lists_ref.structs(u32);
+        const lf = lists_fused.structs(u32);
+        try testing.expectEqualSlices(u32, lr[0 .. experts + 2], lf[0 .. experts + 2]);
+        const tc = lr[experts + 1];
+        try testing.expect(tc > 0 and tc <= max_tiles);
+        const te_off = experts + 2 + rows * top_k;
+        try testing.expectEqualSlices(u32, lr[te_off..][0..tc], lf[te_off..][0..tc]);
+        try testing.expectEqualSlices(u32, lr[te_off + max_tiles ..][0..tc], lf[te_off + max_tiles ..][0..tc]);
+        const pair_off = te_off + 2 * max_tiles;
+        const pair_tc = lr[pair_off];
+        try testing.expectEqual(pair_tc, lf[pair_off]);
+        try testing.expect(pair_tc >= tc and pair_tc <= max_tiles);
+        try testing.expectEqualSlices(u32, lr[pair_off + 1 ..][0..pair_tc], lf[pair_off + 1 ..][0..pair_tc]);
+        try testing.expectEqualSlices(u32, lr[pair_off + 1 + max_tiles ..][0..pair_tc], lf[pair_off + 1 + max_tiles ..][0..pair_tc]);
+        // Verify sorted_routes within each expert holds the exact same multiset of route indices.
+        const sr_off = experts + 2;
+        var scratch_r: [64]u32 = undefined;
+        var scratch_f: [64]u32 = undefined;
+        for (0..experts) |e| {
+            const s0 = lr[e];
+            const s1 = lr[e + 1];
+            const n = s1 - s0;
+            if (n > 0) {
+                @memcpy(scratch_r[0..n], lr[sr_off + s0 ..][0..n]);
+                @memcpy(scratch_f[0..n], lf[sr_off + s0 ..][0..n]);
+                std.sort.heap(u32, scratch_r[0..n], {}, std.sort.asc(u32));
+                std.sort.heap(u32, scratch_f[0..n], {}, std.sort.asc(u32));
+                try testing.expectEqualSlices(u32, scratch_r[0..n], scratch_f[0..n]);
             }
         }
     }

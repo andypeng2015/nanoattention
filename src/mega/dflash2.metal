@@ -338,6 +338,87 @@ kernel void df_bf16_mma_m8n16_direct(device const float *src [[buffer(0)]], devi
     }
 }
 
+// Single-dispatch in-threadgroup Split-K Direct-read hardware MMA BF16 linear (M<=8, N=8, K=64).
+// Splits K across `SIMDS` independent simdgroups (`SIMDS * 32` threads/TG), using private a_tg[SIMDS]
+// and simdgroup_barrier inside the K loop so simdgroups never cross-synchronize until the final reduction.
+// Eliminates intermediate split-K DRAM round-trips and df_bf16_splitk_reduce barriers.
+// Requires p.rows <= 8, p.m % 8 == 0, p.n >= 256, p.n % 64 == 0, p.w % 16 == 0, p.x % 4 == 0, p.xs % 4 == 0.
+template <uint SIMDS>
+inline void mk_bf16_mma_m8n8_intg_splitk_impl(
+    device const float *src, device const uchar *weights, device float *dst,
+    constant MK &p, uint group, uint simd, uint lane,
+    threadgroup bfloat (*a_tg)[8u * 72u], threadgroup float (*red)[64u]) {
+    constexpr uint K = 64u, L = 72u;
+    const uint c0 = group * 8u;
+    if (c0 >= p.m || simd >= SIMDS) return;
+    const uint rows = min(p.rows, 8u);
+    const uint k_blocks = p.n / 64u;
+    const uint kb0 = (k_blocks * simd) / SIMDS;
+    const uint kb1 = (k_blocks * (simd + 1u)) / SIMDS;
+    const uint ar = lane / 4u;
+    const uint ac = (lane % 4u) * 16u;
+    const bool a_ok = ar < rows;
+    const device float4 *xp = reinterpret_cast<const device float4 *>(src + p.x + ulong(p.row0 + (a_ok ? ar : 0u)) * p.xs);
+    const device bfloat *w_base = reinterpret_cast<const device bfloat *>(weights + p.w) + ulong(c0) * p.n;
+    threadgroup bfloat *my_a = a_tg[simd];
+
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint kb = kb0; kb < kb1; ++kb) {
+        const uint k = kb * 64u;
+        const uint xk4 = (k + ac) / 4u;
+        const float4 v0 = a_ok ? xp[xk4] : float4(0.0f);
+        const float4 v1 = a_ok ? xp[xk4 + 1u] : float4(0.0f);
+        const float4 v2 = a_ok ? xp[xk4 + 2u] : float4(0.0f);
+        const float4 v3 = a_ok ? xp[xk4 + 3u] : float4(0.0f);
+        threadgroup bfloat4 *ad = reinterpret_cast<threadgroup bfloat4 *>(my_a + ar * L + ac);
+        ad[0] = bfloat4(v0);
+        ad[1] = bfloat4(v1);
+        ad[2] = bfloat4(v2);
+        ad[3] = bfloat4(v3);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint kf = 0u; kf < K; kf += 8u) {
+            simdgroup_bfloat8x8 af, bf;
+            simdgroup_load(af, my_a + kf, L);
+            simdgroup_load(bf, w_base + k + kf, p.n, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc, af, bf, acc);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint fr = ((lane / 4u) & 4u) + (lane / 2u) % 4u;
+    const uint fc = (((lane / 4u) & 2u) + lane % 2u) * 2u;
+    red[simd][fr * 8u + fc] = acc.thread_elements()[0];
+    red[simd][fr * 8u + fc + 1u] = acc.thread_elements()[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd == 0u && fr < rows) {
+        const uint i0 = fr * 8u + fc;
+        const uint i1 = i0 + 1u;
+        float v0, v1;
+        if constexpr (SIMDS == 4u) {
+            v0 = (red[0][i0] + red[1][i0]) + (red[2][i0] + red[3][i0]);
+            v1 = (red[0][i1] + red[1][i1]) + (red[2][i1] + red[3][i1]);
+        } else {
+            v0 = red[0][i0] + red[1][i0];
+            v1 = red[0][i1] + red[1][i1];
+        }
+        const bool round_out = (p.flags & MK_ROUND_OUT) != 0u;
+        device float *out = dst + p.y + ulong(p.row0 + fr) * p.ys + c0 + fc;
+        out[0] = round_out ? mk_bf16(v0) : v0;
+        out[1] = round_out ? mk_bf16(v1) : v1;
+    }
+}
+
+kernel void mk_bf16_mma_m8n8_intg_splitk(device const float *src [[buffer(0)]], device const uchar *weights [[buffer(1)]],
+                                         device float *dst [[buffer(2)]], constant MK &p [[buffer(8)]],
+                                         uint group [[threadgroup_position_in_grid]],
+                                         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup bfloat a_tg[4][8u * 72u];
+    alignas(16) threadgroup float red[4][64u];
+    mk_bf16_mma_m8n8_intg_splitk_impl<4u>(src, weights, dst, p, group, simd, lane, a_tg, red);
+}
+
 // Direct-read hardware MMA BF16 linear projection (M<=8, N=32, K=64, 128 threads = 4 SIMDs).
 // Caller guarantees w_rows >= ((p.m + 31) / 32) * 32, p.n % 64 == 0, p.w % 16 == 0, p.x % 4 == 0, p.xs % 4 == 0.
 kernel void df_bf16_mma_m8n32_direct(device const float *src [[buffer(0)]], device const uchar *weights [[buffer(1)]],

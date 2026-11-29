@@ -173,15 +173,15 @@ pub const DecodeResult = struct {
 };
 
 pub const DCutState = struct {
-    pub const default_verify_ratios = [_]f64{ 0.368, 0.480, 0.590, 0.658, 0.761, 0.846, 0.930, 1.000 };
+    pub const default_verify_ratios = [_]f64{ 0.598, 0.710, 0.780, 0.838, 0.887, 0.941, 0.974, 1.000 };
     initialized: bool = false,
-    draft_ms: f64 = 4.2,
+    draft_ms: f64 = 3.9,
     verify_ms: [16]f64 = initVerifyMs(),
     gamma: f64 = 1.0,
 
     fn initVerifyMs() [16]f64 {
         var v: [16]f64 = undefined;
-        const base_8: f64 = 45.6;
+        const base_8: f64 = 30.4;
         for (0..16) |i| {
             const ratio = if (i < default_verify_ratios.len) default_verify_ratios[i] else (1.0 + 0.08 * @as(f64, @floatFromInt(i + 1 - default_verify_ratios.len)));
             v[i] = base_8 * ratio;
@@ -244,14 +244,14 @@ pub const DCutState = struct {
                 self.verify_ms[r_idx] = (1.0 - alpha) * self.verify_ms[r_idx] + alpha * verify_ms_obs;
                 var j: usize = r_idx + 1;
                 while (j < 16) : (j += 1) {
-                    if (self.verify_ms[j] < self.verify_ms[j - 1] + 0.5) {
-                        self.verify_ms[j] = self.verify_ms[j - 1] + 0.5;
+                    if (self.verify_ms[j] < self.verify_ms[j - 1] + 0.15) {
+                        self.verify_ms[j] = self.verify_ms[j - 1] + 0.15;
                     }
                 }
                 j = r_idx;
                 while (j > 0) : (j -= 1) {
-                    if (self.verify_ms[j - 1] > self.verify_ms[j] - 0.5) {
-                        self.verify_ms[j - 1] = @max(0.5, self.verify_ms[j] - 0.5);
+                    if (self.verify_ms[j - 1] > self.verify_ms[j] - 0.15) {
+                        self.verify_ms[j - 1] = @max(0.5, self.verify_ms[j] - 0.15);
                     }
                 }
             }
@@ -903,6 +903,8 @@ pub const Draft = struct {
                 try gpu.dispatch(first_ctx, "df_bf16_linear_splitk_rows", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m) * 256, 256);
             } else if (w.tensor.dtype == .bf16 and m >= 16384 and w_rows >= pad32_m and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
                 try gpu.dispatch(first_ctx, "df_bf16_mma_m8n32_direct", &.{ src_buf, w.buffer, dst_buf }, &p, ((@as(usize, m) + 31) / 32) * 128, 128);
+            } else if (w.tensor.dtype == .bf16 and m >= 512 and m <= 4096 and m % 8 == 0 and n >= 256 and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0) {
+                try gpu.dispatch(first_ctx, "mk_bf16_mma_m8n8_intg_splitk", &.{ src_buf, w.buffer, dst_buf }, &p, @as(usize, m / 8) * 128, 128);
             } else if (w.tensor.dtype == .bf16 and (m % 16 == 0 or w_rows >= pad16_m) and n % 64 == 0 and w.tensor.offset % 16 == 0 and src_off % 4 == 0 and src_stride % 4 == 0 and (m % 16 != 0 or (dst_off % 4 == 0 and dst_stride % 4 == 0))) {
                 const n_tiles: u32 = (m + 15) / 16;
                 const k_blocks: u32 = n / 64;

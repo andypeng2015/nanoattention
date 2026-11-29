@@ -52,6 +52,9 @@ typedef struct {
     FMPipelineCacheEntry pipeline_cache[FM_PIPELINE_CACHE_SIZE];
     id<MTLCommandBuffer> command;
     id<MTLComputeCommandEncoder> encoder;
+    id<MTLComputePipelineState> last_pipeline;
+    void *last_buffers[8];
+    size_t last_buffer_count;
     uint64_t submissions, dispatches, barriers;
     double gpu_seconds;
     int has_dispatch;
@@ -65,6 +68,19 @@ static void fail(NSString *message) {
     snprintf(fm_error_text, sizeof(fm_error_text), "%s", message.UTF8String ?: "Metal failure");
 }
 const char *fm_error(void) { return fm_error_text; }
+static void reset_encoder_bindings(FMContext *c) {
+    c->last_pipeline = nil;
+    c->last_buffer_count = 0;
+}
+static void end_encoder(FMContext *c) {
+    if (c->encoder) {
+        [c->encoder endEncoding];
+        [c->encoder release];
+        c->encoder = nil;
+    }
+    c->has_dispatch = 0;
+    reset_encoder_bindings(c);
+}
 static id<MTLComputeCommandEncoder> encoder_for(FMContext *, id<MTLCounterSampleBuffer>, NSUInteger);
 #include "replay_impl.inc"
 
@@ -299,6 +315,7 @@ static id<MTLComputeCommandEncoder> encoder_for(FMContext *c,
         } else if (c->replay && c->replay->active)
             c->encoder = [[c->command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
         else c->encoder = [[c->command computeCommandEncoder] retain];
+        reset_encoder_bindings(c);
         // GPU-address resources are not implicitly tracked by direct bindings.
         // Every split encoder needs the entire logical batch's declarations.
         if (c->profile) {
@@ -356,8 +373,7 @@ static int submit_command(FMContext *c) {
         [c->batch_pool drain]; c->batch_pool = nil;
         return 1;
     }
-    [c->encoder endEncoding]; [c->encoder release]; c->encoder = nil;
-    c->has_dispatch = 0;
+    end_encoder(c);
     ++c->submissions;
     MTLTimestamp cpu_begin = 0, gpu_begin = 0;
     if (c->profile && c->profile->method != FMProfileCommand)
@@ -498,10 +514,20 @@ static int dispatch_impl(void *opaque, const char *name, void *const *buffers, s
     id<MTLComputeCommandEncoder> encoder = encoder_for(c, samples, sample_index);
     if (!encoder) return 0;
     if (c->profile) [c->profile->names addObject:key ?: [NSString stringWithUTF8String:name]];
+    if (count > 8) { fail(@"Too many Metal buffers"); return 0; }
     // Explicit buffer hazards preserve inter-dispatch dependencies within one encoder.
     if (c->has_dispatch) { [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers]; ++c->barriers; }
-    [encoder setComputePipelineState:pipeline];
-    for (size_t i = 0; i < count; ++i) [encoder setBuffer:(id<MTLBuffer>)buffers[i] offset:0 atIndex:i];
+    if (pipeline != c->last_pipeline) {
+        [encoder setComputePipelineState:pipeline];
+        c->last_pipeline = pipeline;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (i >= c->last_buffer_count || buffers[i] != c->last_buffers[i]) {
+            [encoder setBuffer:(id<MTLBuffer>)buffers[i] offset:0 atIndex:i];
+            c->last_buffers[i] = buffers[i];
+        }
+    }
+    if (count > c->last_buffer_count) c->last_buffer_count = count;
     [encoder setBytes:params length:param_size atIndex:8];
     if (samples && c->profile->method == FMProfileDispatch)
         [encoder sampleCountersInBuffer:samples atSampleIndex:sample_index withBarrier:YES];
@@ -511,10 +537,9 @@ static int dispatch_impl(void *opaque, const char *name, void *const *buffers, s
     c->has_dispatch = 1;
     ++c->dispatches;
     if (c->profile && c->profile->method != FMProfileDispatch) {
-        [c->encoder endEncoding]; [c->encoder release]; c->encoder = nil;
+        end_encoder(c);
         // Serial encoders on one command buffer preserve buffer hazards between
         // dispatches; command fallback additionally waits after every dispatch.
-        c->has_dispatch = 0;
         if (c->profile->method == FMProfileCommand) {
             int ok = submit_command(c);
             if (!ok) {
@@ -589,6 +614,7 @@ int fm_d2_dispatch(void *opaque, const char *name, void *const *buffers, size_t 
         if (!c->command) c->command = [[c->queue commandBuffer] retain];
         c->encoder = [[c->command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
         if (!c->encoder) { fail(@"Cannot create compute encoder"); return 0; }
+        reset_encoder_bindings(c);
     }
     if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0;
     return dispatch_impl(opaque, name, buffers, count, params, param_size, threads, group);
@@ -601,8 +627,7 @@ int fm_d2_commit(void *opaque) {
     if (!c->command) return 1;
     if (fm_d2_pending.count && fm_d2_pending.owner != opaque) { fail(@"fm_d2_commit: another context has pending work"); return 0; }
     if (fm_d2_pending.count == FM_D2_PENDING) { fail(@"fm_d2_commit: too many pending command buffers"); return 0; }
-    [c->encoder endEncoding]; [c->encoder release]; c->encoder = nil;
-    c->has_dispatch = 0;
+    end_encoder(c);
     ++c->submissions;
     fm_d2_pending.committed[fm_d2_pending.count] = fm_d2_host_seconds();
     [c->command commit];
@@ -611,6 +636,11 @@ int fm_d2_commit(void *opaque) {
     c->command = nil;
     [c->batch_pool drain]; c->batch_pool = nil;
     return 1;
+}
+int fm_d2_flush_async(void *opaque) {
+    FMContext *c = opaque;
+    if (c->profile || c->replay || !c->command) return 1;
+    return fm_d2_commit(opaque);
 }
 static int fm_d2_retire(FMContext *c, id<MTLCommandBuffer> b, int ok) {
     if (b.status != MTLCommandBufferStatusCompleted) {
@@ -672,8 +702,7 @@ int fm_d2_reap(void *opaque) {
 int fm_d2_finish(void *opaque, int spin, double *times) {
     FMContext *c = opaque;
     if (c->profile || c->replay || !c->command) return fm_finish(opaque);
-    [c->encoder endEncoding]; [c->encoder release]; c->encoder = nil;
-    c->has_dispatch = 0;
+    end_encoder(c);
     ++c->submissions;
     id<MTLCommandBuffer> b = c->command;
     double t0 = fm_d2_host_seconds();

@@ -222,6 +222,7 @@ pub fn normThreads(n: u32) u32 {
 // (exec.d2GatedForward) and the measurements of `nano d2-probe`.
 extern fn fm_d2_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize, c_int) c_int;
 extern fn fm_d2_commit(*anyopaque) c_int;
+extern fn fm_d2_flush_async(*anyopaque) c_int;
 extern fn fm_d2_drain(*anyopaque, usize) c_int;
 extern fn fm_d2_pending_count(*anyopaque) usize;
 extern fn fm_d2_finish(*anyopaque, c_int, ?*[4]f64) c_int;
@@ -249,6 +250,10 @@ pub fn dispatchFlags(ctx: metal.Context, kernel: [:0]const u8, buffers: []const 
 /// Commit the open command buffer without waiting.
 pub fn commitAsync(ctx: metal.Context) !void {
     try d2check(fm_d2_commit(ctx.handle));
+}
+/// Flush an open non-profiled/non-replay command buffer asynchronously into the pending queue.
+pub fn flushAsync(ctx: metal.Context) !void {
+    try d2check(fm_d2_flush_async(ctx.handle));
 }
 /// Wait until at most `keep` asynchronous commits are still pending.
 pub fn drain(ctx: metal.Context, keep: usize) !void {

@@ -120,6 +120,66 @@ kernel void mk_bf16_controller_merge_rows(device const uchar *wf [[buffer(0)]], 
     }
 }
 
+// Hardware MMA controller up-projections + message merge (rows = 1..8, p.n == 64, p.m % 16 == 0).
+// 2 SIMDs = 64 threads per N=16 tile, sharing x_tg[8][72] across all columns & rows with 0-ULP parity.
+kernel void mk_bf16_controller_merge_mma(device const uchar *wf [[buffer(0)]], device const uchar *wg [[buffer(1)]],
+                                         device float *arena [[buffer(2)]], constant MK &p [[buffer(8)]],
+                                         uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint L = 72u;
+    const uint c0 = group * 16u;
+    if (c0 >= p.m) return;
+    alignas(16) threadgroup bfloat x_tg[8u * L];
+    const uint rows = min(p.rows, 8u);
+    const uint ar = tid / 8u;
+    const uint ac = (tid % 8u) * 8u;
+    const bool a_ok = ar < rows;
+    const device float4 *xp = reinterpret_cast<const device float4 *>(arena + p.x + ulong(p.row0 + (a_ok ? ar : 0u)) * p.xs);
+    const float4 v0 = a_ok ? xp[ac / 4u] : float4(0.0f);
+    const float4 v1 = a_ok ? xp[ac / 4u + 1u] : float4(0.0f);
+    reinterpret_cast<threadgroup bfloat4 *>(x_tg + ar * L + ac)[0] = bfloat4(v0);
+    reinterpret_cast<threadgroup bfloat4 *>(x_tg + ar * L + ac)[1] = bfloat4(v1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const device bfloat *fw_base = reinterpret_cast<const device bfloat *>(wf + p.w) + ulong(c0 + simd * 8u) * 64u;
+    const device bfloat *gw_base = reinterpret_cast<const device bfloat *>(wg + p.s) + ulong(c0 + simd * 8u) * 64u;
+    simdgroup_float8x8 acc_f = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc_g = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    #pragma unroll
+    for (uint kf = 0u; kf < 64u; kf += 8u) {
+        simdgroup_bfloat8x8 af, bf, bg;
+        simdgroup_load(af, x_tg + kf, L);
+        simdgroup_load(bf, fw_base + kf, 64u, ulong2(0), true);
+        simdgroup_multiply_accumulate(acc_f, af, bf, acc_f);
+        simdgroup_load(bg, gw_base + kf, 64u, ulong2(0), true);
+        simdgroup_multiply_accumulate(acc_g, af, bg, acc_g);
+    }
+
+    const uint fr = ((lane / 4u) & 4u) + (lane / 2u) % 4u;
+    const uint fc = (((lane / 4u) & 2u) + lane % 2u) * 2u;
+    if (fr < rows) {
+        const uint row_idx = p.row0 + fr;
+        const uint col = c0 + simd * 8u + fc;
+        const float forget0 = tanh(acc_f.thread_elements()[0]);
+        const float forget1 = tanh(acc_f.thread_elements()[1]);
+        const float gain0 = tanh(acc_g.thread_elements()[0]);
+        const float gain1 = tanh(acc_g.thread_elements()[1]);
+        const float hid0 = arena[p.y + ulong(row_idx) * p.ys + col];
+        const float hid1 = arena[p.y + ulong(row_idx) * p.ys + col + 1u];
+        const float msg0 = arena[p.z + ulong(row_idx) * p.zs + col];
+        const float msg1 = arena[p.z + ulong(row_idx) * p.zs + col + 1u];
+        float out0 = (1.0f - forget0) * hid0 + gain0 * msg0;
+        float out1 = (1.0f - forget1) * hid1 + gain1 * msg1;
+        if (p.flags & MK_ROUND_BF16) {
+            out0 = mk_bf16(out0);
+            out1 = mk_bf16(out1);
+        }
+        device float *dst = arena + p.every + ulong(row_idx) * p.pad_k + col;
+        dst[0] = out0;
+        dst[1] = out1;
+    }
+}
+
 // Multi-projection BF16 decode using Lean-proved MultiProjExpr tile mapping (up to 6 outputs).
 // x.kind bits 0..5 select MK_ROUND_OUT per projection.
 template <bool Wide>
@@ -1741,6 +1801,64 @@ inline float mk_nvfp4_dot16_tg(uint2 raw, threadgroup const half2 *tg4, float4 x
     return dot(d0, x0) + dot(d1, x1) + dot(d2, x2) + dot(d3, x3);
 }
 
+template <bool Lut, uint Q>
+inline float4 mk_nvfp4_decode4_q_tg(uint2 raw, threadgroup const half2 *tg4) {
+    if constexpr (Lut) {
+        const uchar4 a = as_type<uchar4>((Q < 2u) ? raw.x : raw.y);
+        constexpr uint b0 = (Q & 1u) * 2u;
+        return float4(half4(tg4[a[b0]], tg4[a[b0 + 1u]]));
+    } else {
+        const uint w = (Q < 2u) ? raw.x : raw.y;
+        return inkling_nvfp4_decode4(((Q & 1u) != 0u) ? (w >> 16) : w);
+    }
+}
+
+template <bool Lut, uint Q>
+inline void mk_nvfp4_quad_accum3(const thread uint2 (&wr)[4], threadgroup const half2 *tg4,
+                                 float4 x0, float4 x1, float4 x2,
+                                 thread float4 &s0, thread float4 &s1, thread float4 &s2) {
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        const float4 d = mk_nvfp4_decode4_q_tg<Lut, Q>(wr[c], tg4);
+        if constexpr (Q == 0u) {
+            s0[c] = dot(d, x0);
+            s1[c] = dot(d, x1);
+            s2[c] = dot(d, x2);
+        } else {
+            s0[c] += dot(d, x0);
+            s1[c] += dot(d, x1);
+            s2[c] += dot(d, x2);
+        }
+    }
+}
+
+template <bool Lut, uint Q>
+inline void mk_nvfp4_quad_accum4(const thread uint2 (&wr)[4], threadgroup const half2 *tg4,
+                                 float4 x0, float4 x1, float4 x2, float4 x3,
+                                 thread float4 &s0, thread float4 &s1, thread float4 &s2, thread float4 &s3) {
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        const float4 d = mk_nvfp4_decode4_q_tg<Lut, Q>(wr[c], tg4);
+        if constexpr (Q == 0u) {
+            s0[c] = dot(d, x0);
+            s1[c] = dot(d, x1);
+            s2[c] = dot(d, x2);
+            s3[c] = dot(d, x3);
+        } else {
+            s0[c] += dot(d, x0);
+            s1[c] += dot(d, x1);
+            s2[c] += dot(d, x2);
+            s3[c] += dot(d, x3);
+        }
+    }
+}
+
+template <bool Bf16Io>
+inline float4 mk_load_f4(device const float4 *xp, device const bfloat4 *xp16, uint idx) {
+    if constexpr (Bf16Io) return float4(xp16[idx]);
+    else return xp[idx];
+}
+
 template <bool Lut>
 inline float4 mk_e4m3x4_decode_tg(uint packed, threadgroup const half *tg8) {
     if constexpr (Lut) {
@@ -3186,7 +3304,786 @@ inline void mk_expert_grouped_down_mx_pair_impl(device float *arena, device cons
     }
 }
 
-#define MK_EXPERT_GROUPED_MX_UP_PAIR(NAME, LUT, BF16IO) \
+// ---- Hybrid Quad-tile grouped MoE: pair table for up_nv16, quad table (n_cur in {1, 2, 3, 4}) for down_nv8 / up_mx / down_mx ----
+template <bool Lut, bool Bf16Out>
+inline void mk_expert_grouped_up_nv16_quad_impl(device float *arena, device const uchar *w, device const uchar *s,
+                                                device const uchar *amax, device const uchar *denom,
+                                                device const uint *lists, constant MKExpert &p,
+                                                threadgroup const half2 *tg4, threadgroup const half *tg8,
+                                                uint gid, uint lane) {
+    const uint cols4 = p.n / 4u;
+    const uint simd_id = gid / 32u;
+    const uint tile_idx = simd_id / cols4;
+    const uint total = p.rows * p.top_k;
+    const uint max_tiles = inkling_moe_max_tiles(p.experts, total);
+    device const uint *expert_off = lists;
+    device const uint *sorted_routes = lists + p.experts + 2u;
+    device const uint *pair_base = sorted_routes + total + 2u * max_tiles;
+    const uint tile_count = pair_base[0];
+    if (tile_idx >= tile_count) return;
+    const uint sub = lane >> 4;
+    const uint l16 = lane & 15u;
+    const uint j = (simd_id % cols4) * 4u + sub * 2u;
+
+    device const uint *tile_e = pair_base + 1u;
+    device const uint *tile_r = tile_e + max_tiles;
+    const uint expert = tile_e[tile_idx];
+    const uint packed = tile_r[tile_idx];
+    const uint off = expert_off[expert] + (packed & 0xFFFFu);
+    const uint n_cur = packed >> 16u;
+    device const uint *entries = sorted_routes + off;
+
+    const ulong base = (ulong(expert) * p.n + j) * 2u * p.k;
+    device const uint2 *wp = (device const uint2 *)(w + p.w + base / 2u);
+    device const uchar *sp = s + p.s + base / 16u;
+    const uint wstep = p.k / 16u;
+    const uint sstep = p.k / 16u;
+    const float outer = mk_load(amax, p.amax, 0u, expert) / mk_load(denom, p.denominator, 0u, 0u);
+
+    if (n_cur == 1u) {
+        const uint route = entries[0];
+        const uint tok_row = p.row0 + route / p.top_k;
+        const uint slot = route % p.top_k;
+        device const float4 *xp = (device const float4 *)(arena + p.x + tok_row * p.xs);
+        float4 acc = 0.0f;
+        for (uint k4 = l16 * 4u; k4 < p.k / 4u; k4 += INKLING_NVFP4_SUBSIMD_LANES * 4u) {
+            const uint b = k4 / 4u;
+            const float4 x0 = xp[k4], x1 = xp[k4 + 1u], x2 = xp[k4 + 2u], x3 = xp[k4 + 3u];
+            if constexpr (Lut) {
+                const uint2 wr[4] = { wp[b], wp[b + wstep], wp[b + 2u * wstep], wp[b + 3u * wstep] };
+                const uchar sr[4] = { sp[b], sp[b + sstep], sp[b + 2u * sstep], sp[b + 3u * sstep] };
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    acc[c] = fma(mk_nvfp4_dot16_tg<true>(wr[c], tg4, x0, x1, x2, x3), float(tg8[sr[c]]), acc[c]);
+                }
+            } else {
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    const float sc = mk_expert_e4m3(sp[b + c * sstep]);
+                    acc[c] = fma(mk_nvfp4_dot16_tg<false>(wp[b + c * wstep], tg4, x0, x1, x2, x3), sc, acc[c]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[c] += simd_shuffle_xor(acc[c], ushort(8));
+            acc[c] += simd_shuffle_xor(acc[c], ushort(4));
+            acc[c] += simd_shuffle_xor(acc[c], ushort(2));
+            acc[c] += simd_shuffle_xor(acc[c], ushort(1));
+        }
+        if (l16 == 0u) {
+            mk_expert_grouped_up_store_one<Bf16Out>(arena, p, tok_row, slot, j, acc * outer);
+        }
+        return;
+    }
+
+    const uint r0 = entries[0], r1 = entries[1];
+    const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+    const uint tr1 = p.row0 + r1 / p.top_k, sl1 = r1 % p.top_k;
+    device const float4 *xp0 = (device const float4 *)(arena + p.x + tr0 * p.xs);
+    device const float4 *xp1 = (device const float4 *)(arena + p.x + tr1 * p.xs);
+    float4 acc0 = 0.0f, acc1 = 0.0f;
+    for (uint k4 = l16 * 4u; k4 < p.k / 4u; k4 += INKLING_NVFP4_SUBSIMD_LANES * 4u) {
+        const uint b = k4 / 4u;
+        const float4 x00 = xp0[k4], x01 = xp0[k4 + 1u], x02 = xp0[k4 + 2u], x03 = xp0[k4 + 3u];
+        const float4 x10 = xp1[k4], x11 = xp1[k4 + 1u], x12 = xp1[k4 + 2u], x13 = xp1[k4 + 3u];
+        if constexpr (Lut) {
+            const uint2 wr[4] = { wp[b], wp[b + wstep], wp[b + 2u * wstep], wp[b + 3u * wstep] };
+            const uchar sr[4] = { sp[b], sp[b + sstep], sp[b + 2u * sstep], sp[b + 3u * sstep] };
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const float sc = float(tg8[sr[c]]);
+                float4 d0, d1, d2, d3;
+                mk_nvfp4_decode16_tg<true>(wr[c], tg4, d0, d1, d2, d3);
+                acc0[c] = fma(dot(d0, x00) + dot(d1, x01) + dot(d2, x02) + dot(d3, x03), sc, acc0[c]);
+                acc1[c] = fma(dot(d0, x10) + dot(d1, x11) + dot(d2, x12) + dot(d3, x13), sc, acc1[c]);
+            }
+        } else {
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const float sc = mk_expert_e4m3(sp[b + c * sstep]);
+                float4 d0, d1, d2, d3;
+                mk_nvfp4_decode16_tg<false>(wp[b + c * wstep], tg4, d0, d1, d2, d3);
+                acc0[c] = fma(dot(d0, x00) + dot(d1, x01) + dot(d2, x02) + dot(d3, x03), sc, acc0[c]);
+                acc1[c] = fma(dot(d0, x10) + dot(d1, x11) + dot(d2, x12) + dot(d3, x13), sc, acc1[c]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        acc0[c] += simd_shuffle_xor(acc0[c], ushort(8));
+        acc0[c] += simd_shuffle_xor(acc0[c], ushort(4));
+        acc0[c] += simd_shuffle_xor(acc0[c], ushort(2));
+        acc0[c] += simd_shuffle_xor(acc0[c], ushort(1));
+        acc1[c] += simd_shuffle_xor(acc1[c], ushort(8));
+        acc1[c] += simd_shuffle_xor(acc1[c], ushort(4));
+        acc1[c] += simd_shuffle_xor(acc1[c], ushort(2));
+        acc1[c] += simd_shuffle_xor(acc1[c], ushort(1));
+    }
+    if (l16 == 0u) {
+        mk_expert_grouped_up_store_one<Bf16Out>(arena, p, tr0, sl0, j, acc0 * outer);
+        mk_expert_grouped_up_store_one<Bf16Out>(arena, p, tr1, sl1, j, acc1 * outer);
+    }
+}
+
+template <bool Lut, bool Bf16Io>
+inline void mk_expert_grouped_down_nv8_quad_impl(device float *arena, device const uchar *w, device const uchar *s,
+                                                 device const uchar *amax, device const uchar *denom,
+                                                 device const uint *lists, device float *partial,
+                                                 constant MKExpert &p, threadgroup const half2 *tg4,
+                                                 threadgroup const half *tg8, uint gid) {
+    const uint cols4 = p.n / 4u;
+    const uint sub8_id = gid >> 3;
+    const uint l8 = gid & 7u;
+    const uint tile_idx = sub8_id / cols4;
+    const uint tile_count = lists[p.experts + 1u];
+    if (tile_idx >= tile_count) return;
+    const uint j = (sub8_id % cols4) * 4u;
+
+    const uint total = p.rows * p.top_k;
+    const uint max_tiles = inkling_moe_max_tiles(p.experts, total);
+    device const uint *expert_off = lists;
+    device const uint *sorted_routes = lists + p.experts + 2u;
+    device const uint *tile_e = sorted_routes + total;
+    device const uint *tile_r = tile_e + max_tiles;
+    const uint expert = tile_e[tile_idx];
+    const uint packed = tile_r[tile_idx];
+    const uint off = expert_off[expert] + (packed & 0xFFFFu);
+    const uint n_cur = packed >> 16u;
+    device const uint *entries = sorted_routes + off;
+
+    const ulong base = (ulong(expert) * p.n + j) * p.k;
+    device const uint2 *wp = (device const uint2 *)(w + p.w + base / 2u);
+    device const uchar *sp = s + p.s + base / 16u;
+    const uint wstep = p.k / 16u;
+    const uint sstep = p.k / 16u;
+    const float outer = mk_load(amax, p.amax, 0u, expert) / mk_load(denom, p.denominator, 0u, 0u);
+
+    if (n_cur == 1u) {
+        const uint route = entries[0];
+        const uint tok_row = p.row0 + route / p.top_k, slot = route % p.top_k;
+        device const float4 *xp = Bf16Io ? nullptr : (device const float4 *)(arena + p.x + tok_row * p.xs + slot * p.k);
+        device const bfloat4 *xp16 = Bf16Io ? (reinterpret_cast<device const bfloat4 *>(arena + p.x + tok_row * p.xs) + (slot * p.k) / 4u) : nullptr;
+        float4 acc = 0.0f;
+        for (uint k4 = l8 * 4u; k4 < p.k / 4u; k4 += INKLING_NVFP4_SUBSIMD8_LANES * 4u) {
+            const uint b = k4 / 4u;
+            const float4 x0 = mk_load_f4<Bf16Io>(xp, xp16, k4);
+            const float4 x1 = mk_load_f4<Bf16Io>(xp, xp16, k4 + 1u);
+            const float4 x2 = mk_load_f4<Bf16Io>(xp, xp16, k4 + 2u);
+            const float4 x3 = mk_load_f4<Bf16Io>(xp, xp16, k4 + 3u);
+            if constexpr (Lut) {
+                const uint2 wr[4] = { wp[b], wp[b + wstep], wp[b + 2u * wstep], wp[b + 3u * wstep] };
+                const uchar sr[4] = { sp[b], sp[b + sstep], sp[b + 2u * sstep], sp[b + 3u * sstep] };
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    acc[c] = fma(mk_nvfp4_dot16_tg<true>(wr[c], tg4, x0, x1, x2, x3), float(tg8[sr[c]]), acc[c]);
+                }
+            } else {
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    const float sc = mk_expert_e4m3(sp[b + c * sstep]);
+                    acc[c] = fma(mk_nvfp4_dot16_tg<false>(wp[b + c * wstep], tg4, x0, x1, x2, x3), sc, acc[c]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            acc[c] += simd_shuffle_xor(acc[c], ushort(4));
+            acc[c] += simd_shuffle_xor(acc[c], ushort(2));
+            acc[c] += simd_shuffle_xor(acc[c], ushort(1));
+        }
+        if (l8 == 0u) {
+            acc *= outer;
+            if (p.round_bf16) for (uint c = 0u; c < 4u; ++c) acc[c] = mk_bf16(acc[c]);
+            mk_expert_grouped_down_store_weighted(arena, partial, p, route, j, acc);
+        }
+        return;
+    }
+
+    if (n_cur == 2u) {
+        const uint r0 = entries[0], r1 = entries[1];
+        const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+        const uint tr1 = p.row0 + r1 / p.top_k, sl1 = r1 % p.top_k;
+        device const float4 *xp0 = Bf16Io ? nullptr : (device const float4 *)(arena + p.x + tr0 * p.xs + sl0 * p.k);
+        device const float4 *xp1 = Bf16Io ? nullptr : (device const float4 *)(arena + p.x + tr1 * p.xs + sl1 * p.k);
+        device const bfloat4 *xp16_0 = Bf16Io ? (reinterpret_cast<device const bfloat4 *>(arena + p.x + tr0 * p.xs) + (sl0 * p.k) / 4u) : nullptr;
+        device const bfloat4 *xp16_1 = Bf16Io ? (reinterpret_cast<device const bfloat4 *>(arena + p.x + tr1 * p.xs) + (sl1 * p.k) / 4u) : nullptr;
+        float4 acc0 = 0.0f, acc1 = 0.0f;
+        for (uint k4 = l8 * 4u; k4 < p.k / 4u; k4 += INKLING_NVFP4_SUBSIMD8_LANES * 4u) {
+            const uint b = k4 / 4u;
+            const float4 x00 = mk_load_f4<Bf16Io>(xp0, xp16_0, k4);
+            const float4 x01 = mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 1u);
+            const float4 x02 = mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 2u);
+            const float4 x03 = mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 3u);
+            const float4 x10 = mk_load_f4<Bf16Io>(xp1, xp16_1, k4);
+            const float4 x11 = mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 1u);
+            const float4 x12 = mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 2u);
+            const float4 x13 = mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 3u);
+            if constexpr (Lut) {
+                const uint2 wr[4] = { wp[b], wp[b + wstep], wp[b + 2u * wstep], wp[b + 3u * wstep] };
+                const uchar sr[4] = { sp[b], sp[b + sstep], sp[b + 2u * sstep], sp[b + 3u * sstep] };
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    const float sc = float(tg8[sr[c]]);
+                    float4 d0, d1, d2, d3;
+                    mk_nvfp4_decode16_tg<true>(wr[c], tg4, d0, d1, d2, d3);
+                    acc0[c] = fma(dot(d0, x00) + dot(d1, x01) + dot(d2, x02) + dot(d3, x03), sc, acc0[c]);
+                    acc1[c] = fma(dot(d0, x10) + dot(d1, x11) + dot(d2, x12) + dot(d3, x13), sc, acc1[c]);
+                }
+            } else {
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    const float sc = mk_expert_e4m3(sp[b + c * sstep]);
+                    float4 d0, d1, d2, d3;
+                    mk_nvfp4_decode16_tg<false>(wp[b + c * wstep], tg4, d0, d1, d2, d3);
+                    acc0[c] = fma(dot(d0, x00) + dot(d1, x01) + dot(d2, x02) + dot(d3, x03), sc, acc0[c]);
+                    acc1[c] = fma(dot(d0, x10) + dot(d1, x11) + dot(d2, x12) + dot(d3, x13), sc, acc1[c]);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            acc0[c] += simd_shuffle_xor(acc0[c], ushort(4));
+            acc0[c] += simd_shuffle_xor(acc0[c], ushort(2));
+            acc0[c] += simd_shuffle_xor(acc0[c], ushort(1));
+            acc1[c] += simd_shuffle_xor(acc1[c], ushort(4));
+            acc1[c] += simd_shuffle_xor(acc1[c], ushort(2));
+            acc1[c] += simd_shuffle_xor(acc1[c], ushort(1));
+        }
+        if (l8 == 0u) {
+            acc0 *= outer;
+            acc1 *= outer;
+            if (p.round_bf16) {
+                for (uint c = 0u; c < 4u; ++c) { acc0[c] = mk_bf16(acc0[c]); acc1[c] = mk_bf16(acc1[c]); }
+            }
+            mk_expert_grouped_down_store_weighted(arena, partial, p, r0, j, acc0);
+            mk_expert_grouped_down_store_weighted(arena, partial, p, r1, j, acc1);
+        }
+        return;
+    }
+
+    if (n_cur == 3u) {
+        device const float4 *xp0 = nullptr, *xp1 = nullptr, *xp2 = nullptr;
+        device const bfloat4 *xp16_0 = nullptr, *xp16_1 = nullptr, *xp16_2 = nullptr;
+        {
+            const uint r0 = entries[0], r1 = entries[1], r2 = entries[2];
+            const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+            const uint tr1 = p.row0 + r1 / p.top_k, sl1 = r1 % p.top_k;
+            const uint tr2 = p.row0 + r2 / p.top_k, sl2 = r2 % p.top_k;
+            if constexpr (Bf16Io) {
+                xp16_0 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr0 * p.xs) + (sl0 * p.k) / 4u;
+                xp16_1 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr1 * p.xs) + (sl1 * p.k) / 4u;
+                xp16_2 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr2 * p.xs) + (sl2 * p.k) / 4u;
+            } else {
+                xp0 = (device const float4 *)(arena + p.x + tr0 * p.xs + sl0 * p.k);
+                xp1 = (device const float4 *)(arena + p.x + tr1 * p.xs + sl1 * p.k);
+                xp2 = (device const float4 *)(arena + p.x + tr2 * p.xs + sl2 * p.k);
+            }
+        }
+        float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+        for (uint k4 = l8 * 4u; k4 < p.k / 4u; k4 += INKLING_NVFP4_SUBSIMD8_LANES * 4u) {
+            const uint b = k4 / 4u;
+            const uint2 wr[4] = { wp[b], wp[b + wstep], wp[b + 2u * wstep], wp[b + 3u * wstep] };
+            const uchar sr[4] = { sp[b], sp[b + sstep], sp[b + 2u * sstep], sp[b + 3u * sstep] };
+            float4 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            mk_nvfp4_quad_accum3<Lut, 0u>(wr, tg4, mk_load_f4<Bf16Io>(xp0, xp16_0, k4), mk_load_f4<Bf16Io>(xp1, xp16_1, k4), mk_load_f4<Bf16Io>(xp2, xp16_2, k4), s0, s1, s2);
+            mk_nvfp4_quad_accum3<Lut, 1u>(wr, tg4, mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 1u), mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 1u), mk_load_f4<Bf16Io>(xp2, xp16_2, k4 + 1u), s0, s1, s2);
+            mk_nvfp4_quad_accum3<Lut, 2u>(wr, tg4, mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 2u), mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 2u), mk_load_f4<Bf16Io>(xp2, xp16_2, k4 + 2u), s0, s1, s2);
+            mk_nvfp4_quad_accum3<Lut, 3u>(wr, tg4, mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 3u), mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 3u), mk_load_f4<Bf16Io>(xp2, xp16_2, k4 + 3u), s0, s1, s2);
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const float sc = Lut ? float(tg8[sr[c]]) : mk_expert_e4m3(sr[c]);
+                acc0[c] = fma(s0[c], sc, acc0[c]);
+                acc1[c] = fma(s1[c], sc, acc1[c]);
+                acc2[c] = fma(s2[c], sc, acc2[c]);
+            }
+        }
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            acc0[c] += simd_shuffle_xor(acc0[c], ushort(4));
+            acc0[c] += simd_shuffle_xor(acc0[c], ushort(2));
+            acc0[c] += simd_shuffle_xor(acc0[c], ushort(1));
+            acc1[c] += simd_shuffle_xor(acc1[c], ushort(4));
+            acc1[c] += simd_shuffle_xor(acc1[c], ushort(2));
+            acc1[c] += simd_shuffle_xor(acc1[c], ushort(1));
+            acc2[c] += simd_shuffle_xor(acc2[c], ushort(4));
+            acc2[c] += simd_shuffle_xor(acc2[c], ushort(2));
+            acc2[c] += simd_shuffle_xor(acc2[c], ushort(1));
+        }
+        if (l8 == 0u) {
+            acc0 *= outer;
+            acc1 *= outer;
+            acc2 *= outer;
+            if (p.round_bf16) {
+                for (uint c = 0u; c < 4u; ++c) { acc0[c] = mk_bf16(acc0[c]); acc1[c] = mk_bf16(acc1[c]); acc2[c] = mk_bf16(acc2[c]); }
+            }
+            mk_expert_grouped_down_store_weighted(arena, partial, p, entries[0], j, acc0);
+            mk_expert_grouped_down_store_weighted(arena, partial, p, entries[1], j, acc1);
+            mk_expert_grouped_down_store_weighted(arena, partial, p, entries[2], j, acc2);
+        }
+        return;
+    }
+
+    device const float4 *xp0 = nullptr, *xp1 = nullptr, *xp2 = nullptr, *xp3 = nullptr;
+    device const bfloat4 *xp16_0 = nullptr, *xp16_1 = nullptr, *xp16_2 = nullptr, *xp16_3 = nullptr;
+    {
+        const uint r0 = entries[0], r1 = entries[1], r2 = entries[2], r3 = entries[3];
+        const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+        const uint tr1 = p.row0 + r1 / p.top_k, sl1 = r1 % p.top_k;
+        const uint tr2 = p.row0 + r2 / p.top_k, sl2 = r2 % p.top_k;
+        const uint tr3 = p.row0 + r3 / p.top_k, sl3 = r3 % p.top_k;
+        if constexpr (Bf16Io) {
+            xp16_0 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr0 * p.xs) + (sl0 * p.k) / 4u;
+            xp16_1 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr1 * p.xs) + (sl1 * p.k) / 4u;
+            xp16_2 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr2 * p.xs) + (sl2 * p.k) / 4u;
+            xp16_3 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr3 * p.xs) + (sl3 * p.k) / 4u;
+        } else {
+            xp0 = (device const float4 *)(arena + p.x + tr0 * p.xs + sl0 * p.k);
+            xp1 = (device const float4 *)(arena + p.x + tr1 * p.xs + sl1 * p.k);
+            xp2 = (device const float4 *)(arena + p.x + tr2 * p.xs + sl2 * p.k);
+            xp3 = (device const float4 *)(arena + p.x + tr3 * p.xs + sl3 * p.k);
+        }
+    }
+    float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint k4 = l8 * 4u; k4 < p.k / 4u; k4 += INKLING_NVFP4_SUBSIMD8_LANES * 4u) {
+        const uint b = k4 / 4u;
+        const uint2 wr[4] = { wp[b], wp[b + wstep], wp[b + 2u * wstep], wp[b + 3u * wstep] };
+        const uchar sr[4] = { sp[b], sp[b + sstep], sp[b + 2u * sstep], sp[b + 3u * sstep] };
+        float4 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        mk_nvfp4_quad_accum4<Lut, 0u>(wr, tg4, mk_load_f4<Bf16Io>(xp0, xp16_0, k4), mk_load_f4<Bf16Io>(xp1, xp16_1, k4), mk_load_f4<Bf16Io>(xp2, xp16_2, k4), mk_load_f4<Bf16Io>(xp3, xp16_3, k4), s0, s1, s2, s3);
+        mk_nvfp4_quad_accum4<Lut, 1u>(wr, tg4, mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 1u), mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 1u), mk_load_f4<Bf16Io>(xp2, xp16_2, k4 + 1u), mk_load_f4<Bf16Io>(xp3, xp16_3, k4 + 1u), s0, s1, s2, s3);
+        mk_nvfp4_quad_accum4<Lut, 2u>(wr, tg4, mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 2u), mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 2u), mk_load_f4<Bf16Io>(xp2, xp16_2, k4 + 2u), mk_load_f4<Bf16Io>(xp3, xp16_3, k4 + 2u), s0, s1, s2, s3);
+        mk_nvfp4_quad_accum4<Lut, 3u>(wr, tg4, mk_load_f4<Bf16Io>(xp0, xp16_0, k4 + 3u), mk_load_f4<Bf16Io>(xp1, xp16_1, k4 + 3u), mk_load_f4<Bf16Io>(xp2, xp16_2, k4 + 3u), mk_load_f4<Bf16Io>(xp3, xp16_3, k4 + 3u), s0, s1, s2, s3);
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            const float sc = Lut ? float(tg8[sr[c]]) : mk_expert_e4m3(sr[c]);
+            acc0[c] = fma(s0[c], sc, acc0[c]);
+            acc1[c] = fma(s1[c], sc, acc1[c]);
+            acc2[c] = fma(s2[c], sc, acc2[c]);
+            acc3[c] = fma(s3[c], sc, acc3[c]);
+        }
+    }
+    #pragma unroll
+    for (uint c = 0u; c < 4u; ++c) {
+        acc0[c] += simd_shuffle_xor(acc0[c], ushort(4));
+        acc0[c] += simd_shuffle_xor(acc0[c], ushort(2));
+        acc0[c] += simd_shuffle_xor(acc0[c], ushort(1));
+        acc1[c] += simd_shuffle_xor(acc1[c], ushort(4));
+        acc1[c] += simd_shuffle_xor(acc1[c], ushort(2));
+        acc1[c] += simd_shuffle_xor(acc1[c], ushort(1));
+        acc2[c] += simd_shuffle_xor(acc2[c], ushort(4));
+        acc2[c] += simd_shuffle_xor(acc2[c], ushort(2));
+        acc2[c] += simd_shuffle_xor(acc2[c], ushort(1));
+        acc3[c] += simd_shuffle_xor(acc3[c], ushort(4));
+        acc3[c] += simd_shuffle_xor(acc3[c], ushort(2));
+        acc3[c] += simd_shuffle_xor(acc3[c], ushort(1));
+    }
+    if (l8 == 0u) {
+        acc0 *= outer;
+        acc1 *= outer;
+        acc2 *= outer;
+        acc3 *= outer;
+        if (p.round_bf16) {
+            for (uint c = 0u; c < 4u; ++c) { acc0[c] = mk_bf16(acc0[c]); acc1[c] = mk_bf16(acc1[c]); acc2[c] = mk_bf16(acc2[c]); acc3[c] = mk_bf16(acc3[c]); }
+        }
+        mk_expert_grouped_down_store_weighted(arena, partial, p, entries[0], j, acc0);
+        mk_expert_grouped_down_store_weighted(arena, partial, p, entries[1], j, acc1);
+        mk_expert_grouped_down_store_weighted(arena, partial, p, entries[2], j, acc2);
+        mk_expert_grouped_down_store_weighted(arena, partial, p, entries[3], j, acc3);
+    }
+}
+
+template <bool Lut, bool Bf16Out>
+inline void mk_expert_grouped_up_mx_quad_impl(device float *arena, device const uchar *w, device const uchar *s,
+                                              device const uint *lists, constant MKExpert &p,
+                                              threadgroup const half *tg8, uint gid, uint lane) {
+    const uint columns = p.n / 2u;
+    const uint simd_id = gid / 32u;
+    const uint tile_idx = simd_id / columns;
+    const uint tile_count = lists[p.experts + 1u];
+    if (tile_idx >= tile_count) return;
+    const uint j = (simd_id % columns) * 2u;
+
+    const uint total = p.rows * p.top_k;
+    const uint max_tiles = inkling_moe_max_tiles(p.experts, total);
+    device const uint *expert_off = lists;
+    device const uint *sorted_routes = lists + p.experts + 2u;
+    device const uint *tile_e = sorted_routes + total;
+    device const uint *tile_r = tile_e + max_tiles;
+    const uint expert = tile_e[tile_idx];
+    const uint packed = tile_r[tile_idx];
+    const uint off = expert_off[expert] + (packed & 0xFFFFu);
+    const uint n_cur = packed >> 16u;
+    device const uint *entries = sorted_routes + off;
+
+    const ulong base = (ulong(expert) * p.n + j) * 2u * p.k;
+    device const uint2 *wp = (device const uint2 *)(w + p.w + base);
+    device const uchar *sp = s + p.s + base / 32u;
+    const uint wstep = p.k / 8u;
+    const uint sstep = p.k / 32u;
+
+    if (n_cur == 1u) {
+        const uint r0 = entries[0];
+        const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+        device const float4 *xp0 = (device const float4 *)(arena + p.x + tr0 * p.xs);
+        float4 acc0 = 0.0f;
+        for (uint k8 = lane; k8 < p.k / 8u; k8 += 32u) {
+            const float4 x00 = xp0[2u * k8], x01 = xp0[2u * k8 + 1u];
+            const uint sb = k8 / 4u;
+            const uint2 wr[4] = { wp[k8], wp[k8 + wstep], wp[k8 + 2u * wstep], wp[k8 + 3u * wstep] };
+            const uchar sr[4] = { sp[sb], sp[sb + sstep], sp[sb + 2u * sstep], sp[sb + 3u * sstep] };
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint e = sr[c];
+                const float scale = as_type<float>(e == 0u ? 0x00400000u : e == 255u ? 0x7fc00000u : e << 23);
+                const float4 w0 = mk_e4m3x4_decode_tg<Lut>(wr[c].x, tg8);
+                const float4 w1 = mk_e4m3x4_decode_tg<Lut>(wr[c].y, tg8);
+                acc0[c] = fma(dot(w0, x00) + dot(w1, x01), scale, acc0[c]);
+            }
+        }
+        acc0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
+        if (lane == 0u) {
+            mk_expert_grouped_up_store_one<Bf16Out>(arena, p, tr0, sl0, j, acc0);
+        }
+        return;
+    }
+
+    if (n_cur == 2u) {
+        const uint r0 = entries[0], r1 = entries[1];
+        const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+        const uint tr1 = p.row0 + r1 / p.top_k, sl1 = r1 % p.top_k;
+        device const float4 *xp0 = (device const float4 *)(arena + p.x + tr0 * p.xs);
+        device const float4 *xp1 = (device const float4 *)(arena + p.x + tr1 * p.xs);
+        float4 acc0 = 0.0f, acc1 = 0.0f;
+        for (uint k8 = lane; k8 < p.k / 8u; k8 += 32u) {
+            const float4 x00 = xp0[2u * k8], x01 = xp0[2u * k8 + 1u];
+            const float4 x10 = xp1[2u * k8], x11 = xp1[2u * k8 + 1u];
+            const uint sb = k8 / 4u;
+            const uint2 wr[4] = { wp[k8], wp[k8 + wstep], wp[k8 + 2u * wstep], wp[k8 + 3u * wstep] };
+            const uchar sr[4] = { sp[sb], sp[sb + sstep], sp[sb + 2u * sstep], sp[sb + 3u * sstep] };
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint e = sr[c];
+                const float scale = as_type<float>(e == 0u ? 0x00400000u : e == 255u ? 0x7fc00000u : e << 23);
+                const float4 w0 = mk_e4m3x4_decode_tg<Lut>(wr[c].x, tg8);
+                const float4 w1 = mk_e4m3x4_decode_tg<Lut>(wr[c].y, tg8);
+                acc0[c] = fma(dot(w0, x00) + dot(w1, x01), scale, acc0[c]);
+                acc1[c] = fma(dot(w0, x10) + dot(w1, x11), scale, acc1[c]);
+            }
+        }
+        acc0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
+        acc1 = float4(simd_sum(acc1.x), simd_sum(acc1.y), simd_sum(acc1.z), simd_sum(acc1.w));
+        if (lane == 0u) {
+            mk_expert_grouped_up_store_one<Bf16Out>(arena, p, tr0, sl0, j, acc0);
+            mk_expert_grouped_up_store_one<Bf16Out>(arena, p, tr1, sl1, j, acc1);
+        }
+        return;
+    }
+
+    if (n_cur == 3u) {
+        device const float4 *xp0 = (device const float4 *)(arena + p.x + (p.row0 + entries[0] / p.top_k) * p.xs);
+        device const float4 *xp1 = (device const float4 *)(arena + p.x + (p.row0 + entries[1] / p.top_k) * p.xs);
+        device const float4 *xp2 = (device const float4 *)(arena + p.x + (p.row0 + entries[2] / p.top_k) * p.xs);
+        float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+        for (uint k8 = lane; k8 < p.k / 8u; k8 += 32u) {
+            const uint sb = k8 / 4u;
+            const uint2 wr[4] = { wp[k8], wp[k8 + wstep], wp[k8 + 2u * wstep], wp[k8 + 3u * wstep] };
+            const uchar sr[4] = { sp[sb], sp[sb + sstep], sp[sb + 2u * sstep], sp[sb + 3u * sstep] };
+            float4 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            {
+                const float4 x0 = xp0[2u * k8], x1 = xp1[2u * k8], x2 = xp2[2u * k8];
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    const float4 w0 = mk_e4m3x4_decode_tg<Lut>(wr[c].x, tg8);
+                    s0[c] = dot(w0, x0);
+                    s1[c] = dot(w0, x1);
+                    s2[c] = dot(w0, x2);
+                }
+            }
+            {
+                const float4 x0 = xp0[2u * k8 + 1u], x1 = xp1[2u * k8 + 1u], x2 = xp2[2u * k8 + 1u];
+                #pragma unroll
+                for (uint c = 0u; c < 4u; ++c) {
+                    const float4 w1 = mk_e4m3x4_decode_tg<Lut>(wr[c].y, tg8);
+                    s0[c] += dot(w1, x0);
+                    s1[c] += dot(w1, x1);
+                    s2[c] += dot(w1, x2);
+                }
+            }
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint e = sr[c];
+                const float scale = as_type<float>(e == 0u ? 0x00400000u : e == 255u ? 0x7fc00000u : e << 23);
+                acc0[c] = fma(s0[c], scale, acc0[c]);
+                acc1[c] = fma(s1[c], scale, acc1[c]);
+                acc2[c] = fma(s2[c], scale, acc2[c]);
+            }
+        }
+        acc0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
+        acc1 = float4(simd_sum(acc1.x), simd_sum(acc1.y), simd_sum(acc1.z), simd_sum(acc1.w));
+        acc2 = float4(simd_sum(acc2.x), simd_sum(acc2.y), simd_sum(acc2.z), simd_sum(acc2.w));
+        if (lane == 0u) {
+            const uint r0 = entries[0], r1 = entries[1], r2 = entries[2];
+            mk_expert_grouped_up_store_one<Bf16Out>(arena, p, p.row0 + r0 / p.top_k, r0 % p.top_k, j, acc0);
+            mk_expert_grouped_up_store_one<Bf16Out>(arena, p, p.row0 + r1 / p.top_k, r1 % p.top_k, j, acc1);
+            mk_expert_grouped_up_store_one<Bf16Out>(arena, p, p.row0 + r2 / p.top_k, r2 % p.top_k, j, acc2);
+        }
+        return;
+    }
+
+    device const float4 *xp0 = (device const float4 *)(arena + p.x + (p.row0 + entries[0] / p.top_k) * p.xs);
+    device const float4 *xp1 = (device const float4 *)(arena + p.x + (p.row0 + entries[1] / p.top_k) * p.xs);
+    device const float4 *xp2 = (device const float4 *)(arena + p.x + (p.row0 + entries[2] / p.top_k) * p.xs);
+    device const float4 *xp3 = (device const float4 *)(arena + p.x + (p.row0 + entries[3] / p.top_k) * p.xs);
+    float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint k8 = lane; k8 < p.k / 8u; k8 += 32u) {
+        const uint sb = k8 / 4u;
+        const uint2 wr[4] = { wp[k8], wp[k8 + wstep], wp[k8 + 2u * wstep], wp[k8 + 3u * wstep] };
+        const uchar sr[4] = { sp[sb], sp[sb + sstep], sp[sb + 2u * sstep], sp[sb + 3u * sstep] };
+        float4 s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        {
+            const float4 x0 = xp0[2u * k8], x1 = xp1[2u * k8], x2 = xp2[2u * k8], x3 = xp3[2u * k8];
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const float4 w0 = mk_e4m3x4_decode_tg<Lut>(wr[c].x, tg8);
+                s0[c] = dot(w0, x0);
+                s1[c] = dot(w0, x1);
+                s2[c] = dot(w0, x2);
+                s3[c] = dot(w0, x3);
+            }
+        }
+        {
+            const float4 x0 = xp0[2u * k8 + 1u], x1 = xp1[2u * k8 + 1u], x2 = xp2[2u * k8 + 1u], x3 = xp3[2u * k8 + 1u];
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const float4 w1 = mk_e4m3x4_decode_tg<Lut>(wr[c].y, tg8);
+                s0[c] += dot(w1, x0);
+                s1[c] += dot(w1, x1);
+                s2[c] += dot(w1, x2);
+                s3[c] += dot(w1, x3);
+            }
+        }
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint e = sr[c];
+            const float scale = as_type<float>(e == 0u ? 0x00400000u : e == 255u ? 0x7fc00000u : e << 23);
+            acc0[c] = fma(s0[c], scale, acc0[c]);
+            acc1[c] = fma(s1[c], scale, acc1[c]);
+            acc2[c] = fma(s2[c], scale, acc2[c]);
+            acc3[c] = fma(s3[c], scale, acc3[c]);
+        }
+    }
+    acc0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
+    acc1 = float4(simd_sum(acc1.x), simd_sum(acc1.y), simd_sum(acc1.z), simd_sum(acc1.w));
+    acc2 = float4(simd_sum(acc2.x), simd_sum(acc2.y), simd_sum(acc2.z), simd_sum(acc2.w));
+    acc3 = float4(simd_sum(acc3.x), simd_sum(acc3.y), simd_sum(acc3.z), simd_sum(acc3.w));
+    if (lane == 0u) {
+        const uint r0 = entries[0], r1 = entries[1], r2 = entries[2], r3 = entries[3];
+        mk_expert_grouped_up_store_one<Bf16Out>(arena, p, p.row0 + r0 / p.top_k, r0 % p.top_k, j, acc0);
+        mk_expert_grouped_up_store_one<Bf16Out>(arena, p, p.row0 + r1 / p.top_k, r1 % p.top_k, j, acc1);
+        mk_expert_grouped_up_store_one<Bf16Out>(arena, p, p.row0 + r2 / p.top_k, r2 % p.top_k, j, acc2);
+        mk_expert_grouped_up_store_one<Bf16Out>(arena, p, p.row0 + r3 / p.top_k, r3 % p.top_k, j, acc3);
+    }
+}
+
+template <bool Lut, bool Bf16Io>
+inline void mk_expert_grouped_down_mx_quad_impl(device float *arena, device const uchar *w, device const uchar *s,
+                                                device const uint *lists, device float *partial,
+                                                constant MKExpert &p, threadgroup const half *tg8, uint gid, uint lane) {
+    const uint columns = p.n / 4u;
+    const uint simd_id = gid / 32u;
+    const uint tile_idx = simd_id / columns;
+    const uint tile_count = lists[p.experts + 1u];
+    if (tile_idx >= tile_count) return;
+    const uint j = (simd_id % columns) * 4u;
+
+    const uint total = p.rows * p.top_k;
+    const uint max_tiles = inkling_moe_max_tiles(p.experts, total);
+    device const uint *expert_off = lists;
+    device const uint *sorted_routes = lists + p.experts + 2u;
+    device const uint *tile_e = sorted_routes + total;
+    device const uint *tile_r = tile_e + max_tiles;
+    const uint expert = tile_e[tile_idx];
+    const uint packed = tile_r[tile_idx];
+    const uint off = expert_off[expert] + (packed & 0xFFFFu);
+    const uint n_cur = packed >> 16u;
+    device const uint *entries = sorted_routes + off;
+
+    const ulong base = (ulong(expert) * p.n + j) * p.k;
+    device const uint *wp = (device const uint *)(w + p.w + base);
+    device const uchar *sp = s + p.s + base / 32u;
+    const uint wstep = p.k / 4u;
+    const uint sstep = p.k / 32u;
+
+    if (n_cur == 1u) {
+        const uint r0 = entries[0];
+        const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+        device const float4 *xp0 = Bf16Io ? nullptr : (device const float4 *)(arena + p.x + tr0 * p.xs + sl0 * p.k);
+        device const bfloat4 *xp16_0 = Bf16Io ? (reinterpret_cast<device const bfloat4 *>(arena + p.x + tr0 * p.xs) + (sl0 * p.k) / 4u) : nullptr;
+        float4 acc0 = 0.0f;
+        for (uint k4 = lane; k4 < p.k / 4u; k4 += 32u) {
+            const float4 x0 = mk_load_f4<Bf16Io>(xp0, xp16_0, k4);
+            const uint sb = k4 / 8u;
+            const uint wr[4] = { wp[k4], wp[k4 + wstep], wp[k4 + 2u * wstep], wp[k4 + 3u * wstep] };
+            const uchar sr[4] = { sp[sb], sp[sb + sstep], sp[sb + 2u * sstep], sp[sb + 3u * sstep] };
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint e = sr[c];
+                const float scale = as_type<float>(e == 0u ? 0x00400000u : e == 255u ? 0x7fc00000u : e << 23);
+                const float4 wv = mk_e4m3x4_decode_tg<Lut>(wr[c], tg8);
+                acc0[c] = fma(dot(wv, x0), scale, acc0[c]);
+            }
+        }
+        acc0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
+        if (lane == 0u) {
+            if (p.round_bf16) for (uint c = 0u; c < 4u; ++c) acc0[c] = mk_bf16(acc0[c]);
+            mk_expert_grouped_down_store_weighted(arena, partial, p, r0, j, acc0);
+        }
+        return;
+    }
+
+    if (n_cur == 2u) {
+        const uint r0 = entries[0], r1 = entries[1];
+        const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+        const uint tr1 = p.row0 + r1 / p.top_k, sl1 = r1 % p.top_k;
+        device const float4 *xp0 = Bf16Io ? nullptr : (device const float4 *)(arena + p.x + tr0 * p.xs + sl0 * p.k);
+        device const float4 *xp1 = Bf16Io ? nullptr : (device const float4 *)(arena + p.x + tr1 * p.xs + sl1 * p.k);
+        device const bfloat4 *xp16_0 = Bf16Io ? (reinterpret_cast<device const bfloat4 *>(arena + p.x + tr0 * p.xs) + (sl0 * p.k) / 4u) : nullptr;
+        device const bfloat4 *xp16_1 = Bf16Io ? (reinterpret_cast<device const bfloat4 *>(arena + p.x + tr1 * p.xs) + (sl1 * p.k) / 4u) : nullptr;
+        float4 acc0 = 0.0f, acc1 = 0.0f;
+        for (uint k4 = lane; k4 < p.k / 4u; k4 += 32u) {
+            const float4 x0 = mk_load_f4<Bf16Io>(xp0, xp16_0, k4);
+            const float4 x1 = mk_load_f4<Bf16Io>(xp1, xp16_1, k4);
+            const uint sb = k4 / 8u;
+            const uint wr[4] = { wp[k4], wp[k4 + wstep], wp[k4 + 2u * wstep], wp[k4 + 3u * wstep] };
+            const uchar sr[4] = { sp[sb], sp[sb + sstep], sp[sb + 2u * sstep], sp[sb + 3u * sstep] };
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint e = sr[c];
+                const float scale = as_type<float>(e == 0u ? 0x00400000u : e == 255u ? 0x7fc00000u : e << 23);
+                const float4 wv = mk_e4m3x4_decode_tg<Lut>(wr[c], tg8);
+                acc0[c] = fma(dot(wv, x0), scale, acc0[c]);
+                acc1[c] = fma(dot(wv, x1), scale, acc1[c]);
+            }
+        }
+        acc0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
+        acc1 = float4(simd_sum(acc1.x), simd_sum(acc1.y), simd_sum(acc1.z), simd_sum(acc1.w));
+        if (lane == 0u) {
+            if (p.round_bf16) {
+                for (uint c = 0u; c < 4u; ++c) { acc0[c] = mk_bf16(acc0[c]); acc1[c] = mk_bf16(acc1[c]); }
+            }
+            mk_expert_grouped_down_store_weighted(arena, partial, p, r0, j, acc0);
+            mk_expert_grouped_down_store_weighted(arena, partial, p, r1, j, acc1);
+        }
+        return;
+    }
+
+    if (n_cur == 3u) {
+        device const float4 *xp0 = nullptr, *xp1 = nullptr, *xp2 = nullptr;
+        device const bfloat4 *xp16_0 = nullptr, *xp16_1 = nullptr, *xp16_2 = nullptr;
+        {
+            const uint r0 = entries[0], r1 = entries[1], r2 = entries[2];
+            const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+            const uint tr1 = p.row0 + r1 / p.top_k, sl1 = r1 % p.top_k;
+            const uint tr2 = p.row0 + r2 / p.top_k, sl2 = r2 % p.top_k;
+            if constexpr (Bf16Io) {
+                xp16_0 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr0 * p.xs) + (sl0 * p.k) / 4u;
+                xp16_1 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr1 * p.xs) + (sl1 * p.k) / 4u;
+                xp16_2 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr2 * p.xs) + (sl2 * p.k) / 4u;
+            } else {
+                xp0 = (device const float4 *)(arena + p.x + tr0 * p.xs + sl0 * p.k);
+                xp1 = (device const float4 *)(arena + p.x + tr1 * p.xs + sl1 * p.k);
+                xp2 = (device const float4 *)(arena + p.x + tr2 * p.xs + sl2 * p.k);
+            }
+        }
+        float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+        for (uint k4 = lane; k4 < p.k / 4u; k4 += 32u) {
+            const float4 x0 = mk_load_f4<Bf16Io>(xp0, xp16_0, k4);
+            const float4 x1 = mk_load_f4<Bf16Io>(xp1, xp16_1, k4);
+            const float4 x2 = mk_load_f4<Bf16Io>(xp2, xp16_2, k4);
+            const uint sb = k4 / 8u;
+            const uint wr[4] = { wp[k4], wp[k4 + wstep], wp[k4 + 2u * wstep], wp[k4 + 3u * wstep] };
+            const uchar sr[4] = { sp[sb], sp[sb + sstep], sp[sb + 2u * sstep], sp[sb + 3u * sstep] };
+            #pragma unroll
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint e = sr[c];
+                const float scale = as_type<float>(e == 0u ? 0x00400000u : e == 255u ? 0x7fc00000u : e << 23);
+                const float4 wv = mk_e4m3x4_decode_tg<Lut>(wr[c], tg8);
+                acc0[c] = fma(dot(wv, x0), scale, acc0[c]);
+                acc1[c] = fma(dot(wv, x1), scale, acc1[c]);
+                acc2[c] = fma(dot(wv, x2), scale, acc2[c]);
+            }
+        }
+        acc0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
+        acc1 = float4(simd_sum(acc1.x), simd_sum(acc1.y), simd_sum(acc1.z), simd_sum(acc1.w));
+        acc2 = float4(simd_sum(acc2.x), simd_sum(acc2.y), simd_sum(acc2.z), simd_sum(acc2.w));
+        if (lane == 0u) {
+            if (p.round_bf16) {
+                for (uint c = 0u; c < 4u; ++c) { acc0[c] = mk_bf16(acc0[c]); acc1[c] = mk_bf16(acc1[c]); acc2[c] = mk_bf16(acc2[c]); }
+            }
+            mk_expert_grouped_down_store_weighted(arena, partial, p, entries[0], j, acc0);
+            mk_expert_grouped_down_store_weighted(arena, partial, p, entries[1], j, acc1);
+            mk_expert_grouped_down_store_weighted(arena, partial, p, entries[2], j, acc2);
+        }
+        return;
+    }
+
+    device const float4 *xp0 = nullptr, *xp1 = nullptr, *xp2 = nullptr, *xp3 = nullptr;
+    device const bfloat4 *xp16_0 = nullptr, *xp16_1 = nullptr, *xp16_2 = nullptr, *xp16_3 = nullptr;
+    {
+        const uint r0 = entries[0], r1 = entries[1], r2 = entries[2], r3 = entries[3];
+        const uint tr0 = p.row0 + r0 / p.top_k, sl0 = r0 % p.top_k;
+        const uint tr1 = p.row0 + r1 / p.top_k, sl1 = r1 % p.top_k;
+        const uint tr2 = p.row0 + r2 / p.top_k, sl2 = r2 % p.top_k;
+        const uint tr3 = p.row0 + r3 / p.top_k, sl3 = r3 % p.top_k;
+        if constexpr (Bf16Io) {
+            xp16_0 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr0 * p.xs) + (sl0 * p.k) / 4u;
+            xp16_1 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr1 * p.xs) + (sl1 * p.k) / 4u;
+            xp16_2 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr2 * p.xs) + (sl2 * p.k) / 4u;
+            xp16_3 = reinterpret_cast<device const bfloat4 *>(arena + p.x + tr3 * p.xs) + (sl3 * p.k) / 4u;
+        } else {
+            xp0 = (device const float4 *)(arena + p.x + tr0 * p.xs + sl0 * p.k);
+            xp1 = (device const float4 *)(arena + p.x + tr1 * p.xs + sl1 * p.k);
+            xp2 = (device const float4 *)(arena + p.x + tr2 * p.xs + sl2 * p.k);
+            xp3 = (device const float4 *)(arena + p.x + tr3 * p.xs + sl3 * p.k);
+        }
+    }
+    float4 acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint k4 = lane; k4 < p.k / 4u; k4 += 32u) {
+        const float4 x0 = mk_load_f4<Bf16Io>(xp0, xp16_0, k4);
+        const float4 x1 = mk_load_f4<Bf16Io>(xp1, xp16_1, k4);
+        const float4 x2 = mk_load_f4<Bf16Io>(xp2, xp16_2, k4);
+        const float4 x3 = mk_load_f4<Bf16Io>(xp3, xp16_3, k4);
+        const uint sb = k4 / 8u;
+        const uint wr[4] = { wp[k4], wp[k4 + wstep], wp[k4 + 2u * wstep], wp[k4 + 3u * wstep] };
+        const uchar sr[4] = { sp[sb], sp[sb + sstep], sp[sb + 2u * sstep], sp[sb + 3u * sstep] };
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            const uint e = sr[c];
+            const float scale = as_type<float>(e == 0u ? 0x00400000u : e == 255u ? 0x7fc00000u : e << 23);
+            const float4 wv = mk_e4m3x4_decode_tg<Lut>(wr[c], tg8);
+            acc0[c] = fma(dot(wv, x0), scale, acc0[c]);
+            acc1[c] = fma(dot(wv, x1), scale, acc1[c]);
+            acc2[c] = fma(dot(wv, x2), scale, acc2[c]);
+            acc3[c] = fma(dot(wv, x3), scale, acc3[c]);
+        }
+    }
+    acc0 = float4(simd_sum(acc0.x), simd_sum(acc0.y), simd_sum(acc0.z), simd_sum(acc0.w));
+    acc1 = float4(simd_sum(acc1.x), simd_sum(acc1.y), simd_sum(acc1.z), simd_sum(acc1.w));
+    acc2 = float4(simd_sum(acc2.x), simd_sum(acc2.y), simd_sum(acc2.z), simd_sum(acc2.w));
+    acc3 = float4(simd_sum(acc3.x), simd_sum(acc3.y), simd_sum(acc3.z), simd_sum(acc3.w));
+    if (lane == 0u) {
+        if (p.round_bf16) {
+            for (uint c = 0u; c < 4u; ++c) { acc0[c] = mk_bf16(acc0[c]); acc1[c] = mk_bf16(acc1[c]); acc2[c] = mk_bf16(acc2[c]); acc3[c] = mk_bf16(acc3[c]); }
+        }
+        mk_expert_grouped_down_store_weighted(arena, partial, p, entries[0], j, acc0);
+        mk_expert_grouped_down_store_weighted(arena, partial, p, entries[1], j, acc1);
+        mk_expert_grouped_down_store_weighted(arena, partial, p, entries[2], j, acc2);
+        mk_expert_grouped_down_store_weighted(arena, partial, p, entries[3], j, acc3);
+    }
+}
+
+#define MK_EXPERT_GROUPED_MX_UP_TILES(NAME, FN, LUT, BF16IO) \
     kernel void NAME(device float *arena [[buffer(0)]], device const uchar *w [[buffer(1)]], \
                      device const uchar *s [[buffer(2)]], device const uchar *amax [[buffer(3)]], \
                      device const uchar *denom [[buffer(4)]], device const uint *lists [[buffer(5)]], \
@@ -3201,9 +4098,9 @@ inline void mk_expert_grouped_down_mx_pair_impl(device float *arena, device cons
             for (uint idx = tid; idx < 256u; idx += tg_size) tg8[idx] = mk_e4m3_h_lut[idx]; \
             threadgroup_barrier(mem_flags::mem_threadgroup); \
         } \
-        mk_expert_grouped_up_mx_pair_impl<LUT, BF16IO>(arena, w, s, lists, p, tg8, gid, lane); \
+        FN<LUT, BF16IO>(arena, w, s, lists, p, tg8, gid, lane); \
     }
-#define MK_EXPERT_GROUPED_MX_DOWN_PAIR(NAME, LUT, BF16IO) \
+#define MK_EXPERT_GROUPED_MX_DOWN_TILES(NAME, FN, LUT, BF16IO) \
     kernel void NAME(device float *arena [[buffer(0)]], device const uchar *w [[buffer(1)]], \
                      device const uchar *s [[buffer(2)]], device const uchar *amax [[buffer(3)]], \
                      device const uchar *denom [[buffer(4)]], device const uint *lists [[buffer(5)]], \
@@ -3218,7 +4115,30 @@ inline void mk_expert_grouped_down_mx_pair_impl(device float *arena, device cons
             for (uint idx = tid; idx < 256u; idx += tg_size) tg8[idx] = mk_e4m3_h_lut[idx]; \
             threadgroup_barrier(mem_flags::mem_threadgroup); \
         } \
-        mk_expert_grouped_down_mx_pair_impl<LUT, BF16IO>(arena, w, s, lists, partial, p, tg8, gid, lane); \
+        FN<LUT, BF16IO>(arena, w, s, lists, partial, p, tg8, gid, lane); \
+    }
+
+#define MK_EXPERT_GROUPED_SIMD_QUAD(NAME, FN, LUT, BF16IO) \
+    kernel void NAME(device float *arena [[buffer(0)]], device const uchar *w [[buffer(1)]], \
+                     device const uchar *s [[buffer(2)]], device const uchar *amax [[buffer(3)]], \
+                     device const uchar *denom [[buffer(4)]], device const uint *lists [[buffer(5)]], \
+                     device float *partial [[buffer(6)]], constant MKExpert &p [[buffer(8)]], \
+                     uint gid [[thread_position_in_grid]], uint tg_pos [[threadgroup_position_in_grid]], \
+                     uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], \
+                     uint tg_size [[threads_per_threadgroup]]) { \
+        (void)partial; \
+        const uint pair_cnt_off = p.experts + 2u + p.rows * p.top_k + 2u * inkling_moe_max_tiles(p.experts, p.rows * p.top_k); \
+        if (((tg_pos * tg_size) / 32u) / (p.n / 4u) >= lists[pair_cnt_off]) return; \
+        threadgroup half2 tg4[LUT ? 256u : 1u]; \
+        threadgroup half tg8[LUT ? 256u : 1u]; \
+        if constexpr (LUT) { \
+            for (uint idx = tid; idx < 256u; idx += tg_size) { \
+                tg4[idx] = mk_fp4_pair_h2_lut[idx]; \
+                tg8[idx] = mk_e4m3_h_lut[idx]; \
+            } \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+        } \
+        FN<LUT, BF16IO>(arena, w, s, amax, denom, lists, p, tg4, tg8, gid, lane); \
     }
 
 MK_EXPERT_GROUPED_SIMD(mk_expert_grouped_up_nv16_pair, mk_expert_grouped_up_nv16_pair_impl, false, false)
@@ -3229,16 +4149,33 @@ MK_EXPERT_GROUPED_DOWN_NV8(mk_expert_grouped_down_nv8_pair, mk_expert_grouped_do
 MK_EXPERT_GROUPED_DOWN_NV8(mk_expert_grouped_down_nv8_pair_bf16, mk_expert_grouped_down_nv8_pair_impl, false, true)
 MK_EXPERT_GROUPED_DOWN_NV8(mk_expert_grouped_down_nv8_pair_lut, mk_expert_grouped_down_nv8_pair_impl, true, false)
 MK_EXPERT_GROUPED_DOWN_NV8(mk_expert_grouped_down_nv8_pair_lut_bf16, mk_expert_grouped_down_nv8_pair_impl, true, true)
-MK_EXPERT_GROUPED_MX_UP_PAIR(mk_expert_grouped_up_mx_pair, false, false)
-MK_EXPERT_GROUPED_MX_UP_PAIR(mk_expert_grouped_up_mx_pair_bf16, false, true)
-MK_EXPERT_GROUPED_MX_UP_PAIR(mk_expert_grouped_up_mx_pair_lut, true, false)
-MK_EXPERT_GROUPED_MX_UP_PAIR(mk_expert_grouped_up_mx_pair_lut_bf16, true, true)
-MK_EXPERT_GROUPED_MX_DOWN_PAIR(mk_expert_grouped_down_mx_pair, false, false)
-MK_EXPERT_GROUPED_MX_DOWN_PAIR(mk_expert_grouped_down_mx_pair_bf16, false, true)
-MK_EXPERT_GROUPED_MX_DOWN_PAIR(mk_expert_grouped_down_mx_pair_lut, true, false)
-MK_EXPERT_GROUPED_MX_DOWN_PAIR(mk_expert_grouped_down_mx_pair_lut_bf16, true, true)
-#undef MK_EXPERT_GROUPED_MX_UP_PAIR
-#undef MK_EXPERT_GROUPED_MX_DOWN_PAIR
+MK_EXPERT_GROUPED_MX_UP_TILES(mk_expert_grouped_up_mx_pair, mk_expert_grouped_up_mx_pair_impl, false, false)
+MK_EXPERT_GROUPED_MX_UP_TILES(mk_expert_grouped_up_mx_pair_bf16, mk_expert_grouped_up_mx_pair_impl, false, true)
+MK_EXPERT_GROUPED_MX_UP_TILES(mk_expert_grouped_up_mx_pair_lut, mk_expert_grouped_up_mx_pair_impl, true, false)
+MK_EXPERT_GROUPED_MX_UP_TILES(mk_expert_grouped_up_mx_pair_lut_bf16, mk_expert_grouped_up_mx_pair_impl, true, true)
+MK_EXPERT_GROUPED_MX_DOWN_TILES(mk_expert_grouped_down_mx_pair, mk_expert_grouped_down_mx_pair_impl, false, false)
+MK_EXPERT_GROUPED_MX_DOWN_TILES(mk_expert_grouped_down_mx_pair_bf16, mk_expert_grouped_down_mx_pair_impl, false, true)
+MK_EXPERT_GROUPED_MX_DOWN_TILES(mk_expert_grouped_down_mx_pair_lut, mk_expert_grouped_down_mx_pair_impl, true, false)
+MK_EXPERT_GROUPED_MX_DOWN_TILES(mk_expert_grouped_down_mx_pair_lut_bf16, mk_expert_grouped_down_mx_pair_impl, true, true)
+MK_EXPERT_GROUPED_SIMD_QUAD(mk_expert_grouped_up_nv16_quad, mk_expert_grouped_up_nv16_quad_impl, false, false)
+MK_EXPERT_GROUPED_SIMD_QUAD(mk_expert_grouped_up_nv16_quad_bf16, mk_expert_grouped_up_nv16_quad_impl, false, true)
+MK_EXPERT_GROUPED_SIMD_QUAD(mk_expert_grouped_up_nv16_quad_lut, mk_expert_grouped_up_nv16_quad_impl, true, false)
+MK_EXPERT_GROUPED_SIMD_QUAD(mk_expert_grouped_up_nv16_quad_lut_bf16, mk_expert_grouped_up_nv16_quad_impl, true, true)
+MK_EXPERT_GROUPED_DOWN_NV8(mk_expert_grouped_down_nv8_quad, mk_expert_grouped_down_nv8_quad_impl, false, false)
+MK_EXPERT_GROUPED_DOWN_NV8(mk_expert_grouped_down_nv8_quad_bf16, mk_expert_grouped_down_nv8_quad_impl, false, true)
+MK_EXPERT_GROUPED_DOWN_NV8(mk_expert_grouped_down_nv8_quad_lut, mk_expert_grouped_down_nv8_quad_impl, true, false)
+MK_EXPERT_GROUPED_DOWN_NV8(mk_expert_grouped_down_nv8_quad_lut_bf16, mk_expert_grouped_down_nv8_quad_impl, true, true)
+MK_EXPERT_GROUPED_MX_UP_TILES(mk_expert_grouped_up_mx_quad, mk_expert_grouped_up_mx_quad_impl, false, false)
+MK_EXPERT_GROUPED_MX_UP_TILES(mk_expert_grouped_up_mx_quad_bf16, mk_expert_grouped_up_mx_quad_impl, false, true)
+MK_EXPERT_GROUPED_MX_UP_TILES(mk_expert_grouped_up_mx_quad_lut, mk_expert_grouped_up_mx_quad_impl, true, false)
+MK_EXPERT_GROUPED_MX_UP_TILES(mk_expert_grouped_up_mx_quad_lut_bf16, mk_expert_grouped_up_mx_quad_impl, true, true)
+MK_EXPERT_GROUPED_MX_DOWN_TILES(mk_expert_grouped_down_mx_quad, mk_expert_grouped_down_mx_quad_impl, false, false)
+MK_EXPERT_GROUPED_MX_DOWN_TILES(mk_expert_grouped_down_mx_quad_bf16, mk_expert_grouped_down_mx_quad_impl, false, true)
+MK_EXPERT_GROUPED_MX_DOWN_TILES(mk_expert_grouped_down_mx_quad_lut, mk_expert_grouped_down_mx_quad_impl, true, false)
+MK_EXPERT_GROUPED_MX_DOWN_TILES(mk_expert_grouped_down_mx_quad_lut_bf16, mk_expert_grouped_down_mx_quad_impl, true, true)
+#undef MK_EXPERT_GROUPED_SIMD_QUAD
+#undef MK_EXPERT_GROUPED_MX_UP_TILES
+#undef MK_EXPERT_GROUPED_MX_DOWN_TILES
 #undef MK_EXPERT_GROUPED_SIMD
 #undef MK_EXPERT_GROUPED_MX_UP
 #undef MK_EXPERT_GROUPED_DOWN_NV8
@@ -3935,35 +4872,58 @@ inline void mk_expert_block_store(device float *arena, device float *partial, co
     }
 }
 
-// Shared compact MoE prefix-sum and tile-table emit helper (standard or PairTiles bm=2 mode).
-template <bool PairTiles>
-inline void mk_moe_finish_tiles(uint E, device uint *expert_off, device uint *tile_count_ptr,
+// Shared compact MoE prefix-sum and tile-table emit helper (0=standard, 1=PairTiles bm=2, 2=QuadTiles bm=4 + secondary pair table).
+template <uint TileMode>
+inline void mk_moe_finish_tiles(uint E, uint max_tiles, device uint *expert_off, device uint *tile_count_ptr,
                                 device uint *tile_e, device uint *tile_r,
                                 threadgroup atomic_uint *tg_count, threadgroup uint *tg_off,
-                                threadgroup uint *tg_tile_base, uint tid, uint simd, uint lane) {
+                                threadgroup uint *tg_tile_base, threadgroup uint *tg_pair_base,
+                                uint tid, uint simd, uint lane) {
     if (simd == 0u) {
         const uint chunk = (E + 31u) / 32u;
         const uint s_e = lane * chunk;
         const uint e_e = min(E, s_e + chunk);
-        uint my_cnt = 0u, my_tiles = 0u;
+        uint my_cnt = 0u, my_tiles = 0u, my_pair_tiles = 0u;
         for (uint e = s_e; e < e_e; ++e) {
             const uint c = atomic_load_explicit(&tg_count[e], memory_order_relaxed);
             my_cnt += c;
-            if (c > 0u) my_tiles += PairTiles ? ((c + 1u) >> 1u) : ((c >> 6u) + ((c & 63u) != 0u ? 1u : 0u));
+            if (c > 0u) {
+                if constexpr (TileMode == 2u) {
+                    my_tiles += (c + 3u) >> 2u;
+                    my_pair_tiles += (c + 1u) >> 1u;
+                } else if constexpr (TileMode == 1u) {
+                    my_tiles += (c + 1u) >> 1u;
+                } else {
+                    my_tiles += (c >> 6u) + ((c & 63u) != 0u ? 1u : 0u);
+                }
+            }
         }
         const uint base_cnt = simd_prefix_exclusive_sum(my_cnt);
         const uint base_tile = simd_prefix_exclusive_sum(my_tiles);
+        uint cur_pt = 0u;
+        if constexpr (TileMode == 2u) cur_pt = simd_prefix_exclusive_sum(my_pair_tiles);
         uint cur_c = base_cnt, cur_t = base_tile;
         for (uint e = s_e; e < e_e; ++e) {
             tg_off[e] = cur_c;
             tg_tile_base[e] = cur_t;
+            if constexpr (TileMode == 2u) tg_pair_base[e] = cur_pt;
             const uint c = atomic_load_explicit(&tg_count[e], memory_order_relaxed);
             cur_c += c;
-            if (c > 0u) cur_t += PairTiles ? ((c + 1u) >> 1u) : ((c >> 6u) + ((c & 63u) != 0u ? 1u : 0u));
+            if (c > 0u) {
+                if constexpr (TileMode == 2u) {
+                    cur_t += (c + 3u) >> 2u;
+                    cur_pt += (c + 1u) >> 1u;
+                } else if constexpr (TileMode == 1u) {
+                    cur_t += (c + 1u) >> 1u;
+                } else {
+                    cur_t += (c >> 6u) + ((c & 63u) != 0u ? 1u : 0u);
+                }
+            }
         }
         if (lane == 31u) {
             tg_off[E] = cur_c;
             tg_tile_base[E] = cur_t;
+            if constexpr (TileMode == 2u) tg_pair_base[E] = cur_pt;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3974,7 +4934,23 @@ inline void mk_moe_finish_tiles(uint E, device uint *expert_off, device uint *ti
         const uint c = tg_off[e + 1u] - tg_off[e];
         if (c > 0u) {
             const uint t0 = tg_tile_base[e];
-            if constexpr (PairTiles) {
+            if constexpr (TileMode == 2u) {
+                const uint nt = (c + 3u) >> 2u;
+                for (uint q = 0u; q < nt; ++q) {
+                    const uint rem = min(4u, c - q * 4u);
+                    tile_e[t0 + q] = e;
+                    tile_r[t0 + q] = (q * 4u) | (rem << 16u);
+                }
+                device uint *pair_tile_e = tile_r + max_tiles + 1u;
+                device uint *pair_tile_r = pair_tile_e + max_tiles;
+                const uint pt0 = tg_pair_base[e];
+                const uint npt = (c + 1u) >> 1u;
+                for (uint q = 0u; q < npt; ++q) {
+                    const uint rem = min(2u, c - q * 2u);
+                    pair_tile_e[pt0 + q] = e;
+                    pair_tile_r[pt0 + q] = (q * 2u) | (rem << 16u);
+                }
+            } else if constexpr (TileMode == 1u) {
                 const uint nt = (c + 1u) >> 1u;
                 for (uint q = 0u; q < nt; ++q) {
                     const uint rem = min(2u, c - q * 2u);
@@ -3995,17 +4971,21 @@ inline void mk_moe_finish_tiles(uint E, device uint *expert_off, device uint *ti
             }
         }
     }
-    if (tid == 0u) *tile_count_ptr = tg_tile_base[E];
+    if (tid == 0u) {
+        *tile_count_ptr = tg_tile_base[E];
+        if constexpr (TileMode == 2u) *(tile_r + max_tiles) = tg_pair_base[E];
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 // Single-TG compact MoE tile builder (expert_off[E+1], tile_count[1], sorted_routes[total], tile_e[max_tiles], tile_r[max_tiles]).
-template <bool PairTiles>
+template <uint TileMode>
 inline void mk_expert_group_tiles_impl(device const float *arena, device uint *lists,
                                        constant MKExpert &p,
                                        threadgroup atomic_uint *tg_count,
                                        threadgroup uint *tg_off,
                                        threadgroup uint *tg_tile_base,
+                                       threadgroup uint *tg_pair_base,
                                        uint tid, uint simd, uint lane) {
     const uint E = p.experts;
     const uint total = p.rows * p.top_k;
@@ -4027,7 +5007,7 @@ inline void mk_expert_group_tiles_impl(device const float *arena, device uint *l
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    mk_moe_finish_tiles<PairTiles>(E, expert_off, tile_count_ptr, tile_e, tile_r, tg_count, tg_off, tg_tile_base, tid, simd, lane);
+    mk_moe_finish_tiles<TileMode>(E, max_tiles, expert_off, tile_count_ptr, tile_e, tile_r, tg_count, tg_off, tg_tile_base, tg_pair_base, tid, simd, lane);
 
     for (uint i = tid; i < total; i += 256u) {
         const uint row = p.row0 + i / p.top_k;
@@ -4046,7 +5026,7 @@ kernel void mk_expert_group_tiles(device const float *arena [[buffer(0)]], devic
     threadgroup atomic_uint tg_count[512];
     threadgroup uint tg_off[513];
     threadgroup uint tg_tile_base[513];
-    mk_expert_group_tiles_impl<false>(arena, lists, p, tg_count, tg_off, tg_tile_base, tid, simd, lane);
+    mk_expert_group_tiles_impl<0u>(arena, lists, p, tg_count, tg_off, tg_tile_base, (threadgroup uint *)nullptr, tid, simd, lane);
 }
 
 kernel void mk_expert_group_pair_tiles(device const float *arena [[buffer(0)]], device uint *lists [[buffer(1)]],
@@ -4055,7 +5035,17 @@ kernel void mk_expert_group_pair_tiles(device const float *arena [[buffer(0)]], 
     threadgroup atomic_uint tg_count[512];
     threadgroup uint tg_off[513];
     threadgroup uint tg_tile_base[513];
-    mk_expert_group_tiles_impl<true>(arena, lists, p, tg_count, tg_off, tg_tile_base, tid, simd, lane);
+    mk_expert_group_tiles_impl<1u>(arena, lists, p, tg_count, tg_off, tg_tile_base, (threadgroup uint *)nullptr, tid, simd, lane);
+}
+
+kernel void mk_expert_group_quad_tiles(device const float *arena [[buffer(0)]], device uint *lists [[buffer(1)]],
+                                       constant MKExpert &p [[buffer(8)]], uint tid [[thread_index_in_threadgroup]],
+                                       uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup atomic_uint tg_count[512];
+    threadgroup uint tg_off[513];
+    threadgroup uint tg_tile_base[513];
+    threadgroup uint tg_pair_base[513];
+    mk_expert_group_tiles_impl<2u>(arena, lists, p, tg_count, tg_off, tg_tile_base, tg_pair_base, tid, simd, lane);
 }
 
 // Fused top-k routing + compact grouped MoE tile builder (rows <= 8, E <= 128, top_k <= 8).
@@ -4063,7 +5053,7 @@ kernel void mk_expert_group_pair_tiles(device const float *arena [[buffer(0)]], 
 #if INKLING_ROUTE_GROUP_MAX_EXPERTS != 128u || INKLING_ROUTE_GROUP_MAX_PAIRS != 64u || INKLING_BF16_MMA_TILE_N32 != 32u
 #error inkling_fast geometry mismatch with verified inkling_plan.metal
 #endif
-template <bool PairTiles>
+template <uint TileMode>
 inline void mk_route_topk_group_tiles_impl(
     device float *arena,
     device const uchar *correction,
@@ -4073,6 +5063,7 @@ inline void mk_route_topk_group_tiles_impl(
     threadgroup atomic_uint *tg_count,
     threadgroup uint *tg_off,
     threadgroup uint *tg_tile_base,
+    threadgroup uint *tg_pair_base,
     uint lane,
     uint simd,
     uint tid) {
@@ -4148,7 +5139,7 @@ inline void mk_route_topk_group_tiles_impl(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    mk_moe_finish_tiles<PairTiles>(E, expert_off, tile_count_ptr, tile_e, tile_r, tg_count, tg_off, tg_tile_base, tid, simd, lane);
+    mk_moe_finish_tiles<TileMode>(E, max_tiles, expert_off, tile_count_ptr, tile_e, tile_r, tg_count, tg_off, tg_tile_base, tg_pair_base, tid, simd, lane);
 
     for (uint i = tid; i < total_routes; i += 256u) {
         const uint e = tg_winners[i];
@@ -4171,7 +5162,7 @@ kernel void mk_route_topk_group_tiles(
     threadgroup atomic_uint tg_count[128];
     threadgroup uint tg_off[129];
     threadgroup uint tg_tile_base[129];
-    mk_route_topk_group_tiles_impl<false>(arena, correction, lists, p, tg_winners, tg_count, tg_off, tg_tile_base, lane, simd, tid);
+    mk_route_topk_group_tiles_impl<0u>(arena, correction, lists, p, tg_winners, tg_count, tg_off, tg_tile_base, (threadgroup uint *)nullptr, lane, simd, tid);
 }
 
 kernel void mk_route_topk_pair_tiles(
@@ -4186,7 +5177,23 @@ kernel void mk_route_topk_pair_tiles(
     threadgroup atomic_uint tg_count[128];
     threadgroup uint tg_off[129];
     threadgroup uint tg_tile_base[129];
-    mk_route_topk_group_tiles_impl<true>(arena, correction, lists, p, tg_winners, tg_count, tg_off, tg_tile_base, lane, simd, tid);
+    mk_route_topk_group_tiles_impl<1u>(arena, correction, lists, p, tg_winners, tg_count, tg_off, tg_tile_base, (threadgroup uint *)nullptr, lane, simd, tid);
+}
+
+kernel void mk_route_topk_quad_tiles(
+    device float *arena [[buffer(0)]],
+    device const uchar *correction [[buffer(1)]],
+    device uint *lists [[buffer(2)]],
+    constant MK &p [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint tg_winners[64];
+    threadgroup atomic_uint tg_count[128];
+    threadgroup uint tg_off[129];
+    threadgroup uint tg_tile_base[129];
+    threadgroup uint tg_pair_base[129];
+    mk_route_topk_group_tiles_impl<2u>(arena, correction, lists, p, tg_winners, tg_count, tg_off, tg_tile_base, tg_pair_base, lane, simd, tid);
 }
 
 kernel void mk_expert_combine_mm_bf16(device float *arena [[buffer(0)]], device const bfloat *partial [[buffer(1)]],

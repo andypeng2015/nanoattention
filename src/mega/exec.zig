@@ -112,7 +112,7 @@ pub const Engine = struct {
     steps: []plan.Step,
     independent_launches: ?[]bool = null,
     /// Kept only across adjacent expert operations, with no intervening writes.
-    expert_routes: ?struct { off: u32, stride: u32, row0: u32, rows: u32, experts: u32, top_k: u32, compact: bool, pair_tiles: bool = false } = null,
+    expert_routes: ?struct { off: u32, stride: u32, row0: u32, rows: u32, experts: u32, top_k: u32, compact: bool, tile_mode: u8 = 0 } = null,
     /// Packed BF16 intermediate written by expert_gate_up for immediately following expert_down.
     expert_up_bf16: ?struct { x_off: u32, x_stride: u32, r_off: u32, r_stride: u32, row0: u32, rows: u32, experts: u32, top_k: u32 } = null,
     expert_bf16_out: bool = false,
@@ -497,12 +497,12 @@ pub const Engine = struct {
                 // or compact tile table (expert_off + tile_count + sorted_routes + tileE + tileR).
                 .expert_gate_up => |e| {
                     const pairs = @as(usize, tile_rows) * e.top_k;
-                    const compact = @as(usize, e.experts) + 2 + pairs + 2 * inkling_plan.moeMaxTiles(e.experts, @intCast(pairs));
+                    const compact = @as(usize, e.experts) + 3 + pairs + 4 * inkling_plan.moeMaxTiles(e.experts, @intCast(pairs));
                     lists = @max(lists, @max(@as(usize, e.experts) * (pairs + 1 + list_segments), compact));
                 },
                 .expert_down => |e| {
                     const pairs = @as(usize, tile_rows) * e.top_k;
-                    const compact = @as(usize, e.experts) + 2 + pairs + 2 * inkling_plan.moeMaxTiles(e.experts, @intCast(pairs));
+                    const compact = @as(usize, e.experts) + 3 + pairs + 4 * inkling_plan.moeMaxTiles(e.experts, @intCast(pairs));
                     lists = @max(lists, @max(@as(usize, e.experts) * (pairs + 1 + list_segments), compact));
                     values = @max(values, @as(usize, e.top_k) * e.out.width * tile_rows);
                 },
@@ -1120,6 +1120,12 @@ pub const Engine = struct {
         self.bias16 = null;
         self.inline_bias = null;
         self.force_barrier = false;
+        const early_on = (T <= 8 and trace == null and self.tap == null and self.knobs.concurrent_scratch);
+        const early_at: u64 = 100;
+        const early2_at: u64 = 600;
+        var flushed_early: u32 = 0;
+        var new_chunk = false;
+        errdefer if (flushed_early > 0 and gpu.pending(self.ctx) != 0) gpu.drain(self.ctx, 0) catch {};
         var skipped_barrier = false;
         for (self.steps, 0..) |step, step_i| {
             const first = step.first();
@@ -1160,8 +1166,9 @@ pub const Engine = struct {
                     else => false,
                 };
                 if (trace == null and self.tap == null) if (self.independent_launches) |v| {
-                    if ((step_i == 0 or (allow_concurrent and v[step_i])) and !skipped_barrier and !self.force_barrier) self.ctx.nano_dispatch_flags = gpu.d2_concurrent;
+                    if (new_chunk or (((step_i == 0 or (allow_concurrent and v[step_i])) and !skipped_barrier and !self.force_barrier))) self.ctx.nano_dispatch_flags = gpu.d2_concurrent;
                 };
+                new_chunk = false;
                 skipped_barrier = false;
                 self.force_barrier = false;
                 defer self.ctx.nano_dispatch_flags = null;
@@ -1190,6 +1197,17 @@ pub const Engine = struct {
                         self.expert_up_bf16 = null;
                         try encodeFused(self, step, row0, T - row0);
                     },
+                }
+            }
+            if (early_on) {
+                const disp = self.ctx.stats().dispatches - before.dispatches;
+                const threshold: u64 = if (flushed_early == 0) early_at else if (flushed_early == 1 and early2_at > 0) early2_at else 0;
+                if (threshold > 0 and disp >= threshold) {
+                    try gpu.flushAsync(self.ctx);
+                    flushed_early += 1;
+                    new_chunk = true;
+                    skipped_barrier = false;
+                    self.force_barrier = false;
                 }
             }
             const end = first + step.len();
@@ -1268,7 +1286,17 @@ pub const Engine = struct {
             }
         }
         const t_encoded = io.now() catch 0; // decode climb 2
-        try self.ctx.finish();
+        if (trace == null and self.tap == null) {
+            const verify_spin = self.knobs.d2_spin;
+            if (flushed_early > 0 or verify_spin) {
+                try gpu.finishWait(self.ctx, verify_spin, null);
+                if (gpu.pending(self.ctx) != 0) try gpu.drain(self.ctx, 0);
+            } else {
+                try self.ctx.finish();
+            }
+        } else {
+            try self.ctx.finish();
+        }
         const t_done = io.now() catch 0; // decode climb 2
         const after = self.ctx.stats();
         self.last = .{ .dispatches = after.dispatches - before.dispatches, .submissions = after.submissions - before.submissions, .gpu_seconds = after.gpu_seconds - before.gpu_seconds, .encode_seconds = t_encoded - t_begin, .wait_seconds = t_done - t_encoded };
@@ -1550,7 +1578,14 @@ pub const Engine = struct {
         return names[idx];
     }
 
-    fn expertGroupedKernel(down: bool, nvfp4: bool, bf16_io: bool, lut: bool, pair_tiles: bool) [:0]const u8 {
+    fn expertTileMode(self: *const Engine, rows: u32, experts: u32, top_k: u32) u8 {
+        if (self.knobs.expert_nvfp4_fast and experts >= rows * top_k) {
+            return if (rows >= 3) 2 else 1;
+        }
+        return 0;
+    }
+
+    fn expertGroupedKernel(down: bool, nvfp4: bool, bf16_io: bool, lut: bool, tile_mode: u8) [:0]const u8 {
         const standard = [_][:0]const u8{
             "mk_expert_grouped_up_mx",
             "mk_expert_grouped_down_mx",
@@ -1587,11 +1622,33 @@ pub const Engine = struct {
             "mk_expert_grouped_up_nv16_pair_lut_bf16",
             "mk_expert_grouped_down_nv8_pair_lut_bf16",
         };
+        const quad = [_][:0]const u8{
+            "mk_expert_grouped_up_mx_quad",
+            "mk_expert_grouped_down_mx_quad",
+            "mk_expert_grouped_up_nv16_quad",
+            "mk_expert_grouped_down_nv8_quad",
+            "mk_expert_grouped_up_mx_quad_bf16",
+            "mk_expert_grouped_down_mx_quad_bf16",
+            "mk_expert_grouped_up_nv16_quad_bf16",
+            "mk_expert_grouped_down_nv8_quad_bf16",
+            "mk_expert_grouped_up_mx_quad_lut",
+            "mk_expert_grouped_down_mx_quad_lut",
+            "mk_expert_grouped_up_nv16_quad_lut",
+            "mk_expert_grouped_down_nv8_quad_lut",
+            "mk_expert_grouped_up_mx_quad_lut_bf16",
+            "mk_expert_grouped_down_mx_quad_lut_bf16",
+            "mk_expert_grouped_up_nv16_quad_lut_bf16",
+            "mk_expert_grouped_down_nv8_quad_lut_bf16",
+        };
         const idx: usize = (@as(usize, @intFromBool(down)) << 0) |
             (@as(usize, @intFromBool(nvfp4)) << 1) |
             (@as(usize, @intFromBool(bf16_io)) << 2) |
             (@as(usize, @intFromBool(lut)) << 3);
-        return (if (pair_tiles) paired else standard)[idx];
+        return switch (tile_mode) {
+            2 => quad[idx],
+            1 => paired[idx],
+            else => standard[idx],
+        };
     }
 
     fn expertVecKernel(comptime base_names: [4][:0]const u8, bf16_io: bool, lut: bool) [:0]const u8 {
@@ -1657,18 +1714,22 @@ pub const Engine = struct {
             (if (!down) p.k % 256 == 0 and p.w % 8 == 0 else p.k % 128 == 0 and (if (p.nvfp4 != 0) p.w % 8 == 0 else p.w % 4 == 0)))
         {
             const tile = self.expert_tiles.?;
-            const pair_tiles = p.experts >= p.rows * p.top_k;
-            const key: @TypeOf(self.expert_routes.?) = .{ .off = r.off, .stride = r.stride, .row0 = p.row0, .rows = p.rows, .experts = p.experts, .top_k = p.top_k, .compact = true, .pair_tiles = pair_tiles };
+            const tile_mode = self.expertTileMode(p.rows, p.experts, p.top_k);
+            const key: @TypeOf(self.expert_routes.?) = .{ .off = r.off, .stride = r.stride, .row0 = p.row0, .rows = p.rows, .experts = p.experts, .top_k = p.top_k, .compact = true, .tile_mode = tile_mode };
             const reusable = if (prev_routes) |prev| std.meta.eql(prev, key) else false;
             if (!reusable) {
-                const tb_name: [:0]const u8 = if (pair_tiles) "mk_expert_group_pair_tiles" else "mk_expert_group_tiles";
+                const tb_name: [:0]const u8 = switch (tile_mode) {
+                    2 => "mk_expert_group_quad_tiles",
+                    1 => "mk_expert_group_pair_tiles",
+                    else => "mk_expert_group_tiles",
+                };
                 try gpu.dispatch(self.ctx, tb_name, &.{ self.arena, tile[0] }, p, 256, 256);
                 self.ctx.nano_dispatch_flags = null;
             }
             self.expert_routes = key;
             const bf16_io = (if (down) self.expert_bf16_in else self.expert_bf16_out) and
                 p.round_bf16 != 0 and (if (down) p.n % 4 == 0 and p.y % 4 == 0 and p.ys % 4 == 0 else true);
-            const gname = expertGroupedKernel(down, p.nvfp4 != 0, bf16_io, self.knobs.expert_fp_lut, pair_tiles);
+            const gname = expertGroupedKernel(down, p.nvfp4 != 0, bf16_io, self.knobs.expert_fp_lut, tile_mode);
             const max_tiles: usize = inkling_plan.moeMaxTiles(p.experts, p.rows * p.top_k);
             const col_units: usize = if (down) (p.n / 4) else if (p.nvfp4 != 0) (p.n / 4) else (p.n / 2);
             const lanes_per_unit: usize = if (down and p.nvfp4 != 0) 8 else 32;
@@ -1908,6 +1969,13 @@ pub const Engine = struct {
                     } else {
                         try gpu.dispatch(self.ctx, "mk_bf16_mma_m8n16_direct", &.{ w.buffer, self.arena }, &p, ((@as(usize, p.m) + 15) / 16) * 64, 64);
                     }
+                } else if (self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
+                    w.tensor.dtype == .bf16 and w.quant == null and
+                    rows >= 1 and rows <= 8 and l.input_bf16 and p.m >= 512 and p.m <= 4096 and p.n >= 256 and
+                    p.m % 8 == 0 and p.n % 64 == 0 and w.tensor.offset % 16 == 0 and
+                    p.x % 4 == 0 and p.xs % 4 == 0)
+                {
+                    try gpu.dispatch(self.ctx, "mk_bf16_mma_m8n8_intg_splitk", &.{ self.arena, w.buffer, self.arena }, &p, @as(usize, p.m / 8) * 128, 128);
                 } else if (self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and self.splitk_mma != null and
                     w.tensor.dtype == .bf16 and w.quant == null and
                     rows >= 1 and rows <= 8 and l.input_bf16 and p.m >= 512 and p.m <= 4096 and p.n >= 512 and
@@ -2349,11 +2417,15 @@ pub const Engine = struct {
                     (self.knobs.expert_nvfp4_fast or self.knobs.expert_block_m64n64) and r.experts <= 128 and r.top_k <= 8)
                 {
                     const tile = self.expert_tiles.?;
-                    const pair_tiles = self.knobs.expert_nvfp4_fast and r.experts >= rows * r.top_k;
-                    const rk_name: [:0]const u8 = if (pair_tiles) "mk_route_topk_pair_tiles" else "mk_route_topk_group_tiles";
+                    const tile_mode = self.expertTileMode(rows, r.experts, r.top_k);
+                    const rk_name: [:0]const u8 = switch (tile_mode) {
+                        2 => "mk_route_topk_quad_tiles",
+                        1 => "mk_route_topk_pair_tiles",
+                        else => "mk_route_topk_group_tiles",
+                    };
                     self.ctx.nano_dispatch_flags = null;
                     try gpu.dispatch(self.ctx, rk_name, &.{ self.arena, correction.buffer, tile[0] }, &p, 256, 256);
-                    self.expert_routes = .{ .off = o.off, .stride = o.stride, .row0 = row0, .rows = rows, .experts = r.experts, .top_k = r.top_k, .compact = true, .pair_tiles = pair_tiles };
+                    self.expert_routes = .{ .off = o.off, .stride = o.stride, .row0 = row0, .rows = rows, .experts = r.experts, .top_k = r.top_k, .compact = true, .tile_mode = tile_mode };
                 } else {
                     try gpu.dispatch(self.ctx, "mk_route_topk", &.{ self.arena, correction.buffer }, &p, @as(usize, rows) * 32, 256);
                 }
@@ -2870,6 +2942,13 @@ fn encodeControllerMerge(self: *Engine, ops: []const ir.Op, i: u32, rows: u32, p
     p.n = l0.x.width;
     p.m = m.out.width;
     if (m.round == .bf16) p.flags |= gpu.flag_round_bf16;
+    if (self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and l0.input_bf16 and l1.input_bf16 and
+        p.n == 64 and p.m % 16 == 0 and w0.tensor.offset % 16 == 0 and w1.tensor.offset % 16 == 0 and
+        xin.off % 4 == 0 and xin.stride % 4 == 0)
+    {
+        try gpu.dispatch(self.ctx, "mk_bf16_controller_merge_mma", &.{ w0.buffer, w1.buffer, self.arena }, p, @as(usize, p.m / 16) * 64, 64);
+        return true;
+    }
     try gpu.dispatch(self.ctx, "mk_bf16_controller_merge", &.{ w0.buffer, w1.buffer, self.arena }, p, @as(usize, rows) * ((@as(usize, p.m) + 3) / 4) * 32, self.knobs.linear_group);
     return true;
 }
@@ -3117,8 +3196,8 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 var mp = p;
                 const fused_merge = if (self.knobs.fuse_controller_merge) try encodeControllerMerge(self, ops, ops_base, rows, &mp) else false;
                 self.ctx.nano_dispatch_flags = null;
-                self.force_barrier = true;
                 if (!fused_merge) {
+                    self.force_barrier = true;
                     for (0..3) |k| try self.encode(ops[ops_base + k], row0, rows);
                 }
                 try self.encodeRound(ops[ops_base + 3], row0, rows, cmn.round_out);
