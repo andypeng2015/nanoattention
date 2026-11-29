@@ -360,6 +360,21 @@ python3 tools/nano_eval.py run "$CKPT" --draft "$DRAFT" \
 python3 tools/nano_eval.py compare benchmarks/inkling-eval-v031.json candidate.json --gate
 ```
 
+#### `v0.3.3`: Wave 4–6 M3 Ultra Kernels, Default Q8 DFlash 2 & Native Vision Encoder
+
+Verified 2-repeat `ReleaseFast` M3 Ultra `core` results ([`benchmarks/inkling-eval-v033.md`](benchmarks/inkling-eval-v033.md), `--mode both --strict --repeats 2 --context 8192` using the default `src/mega/presets/inkling.json` preset):
+
+| Config | Pass | Coherent | Parity | Leaks | Prefill (`tok/s`) | Coherent Decode (`tok/s`) | Short (`tok/s`) | 4K+ (`tok/s`) | `mean_step` | Speedup | vs `v0.3.2` |
+| :--- | :---: | :---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| **`3p_off`** | **6/6** | 6/6 | 6/6 | 0 | `1,231.5` | **`149.84`** | **`157.35`** | **`126.96`** | `4.70` | **`2.54×`** | **`+38.9%`** (`107.90 -> 149.84`) |
+| **`3p_hidden`** | **6/6** | 6/6 | 6/6 | 0 | `1,230.1` | **`142.19`** | **`154.66`** | **`117.02`** | `4.34` | **`2.44×`** | **`+29.0%`** (`110.23 -> 142.19`) |
+
+- **Default Q8 DFlash 2 draft quantization (`"dflash_quant": 1`):** [`src/mega/presets/inkling.json`](src/mega/presets/inkling.json) enables on-load Q8 draft quantization (`dflash_quant=1`) by default while preserving `6/6` exact greedy parity (`base == draft`).
+- **Unified BF16 MMA & in-TG split-K:** `df_q8_mma_m8n32` / `df_q8_mma_m8n16` Q8 draft MMA kernels, unified target `m8n32`/`m8n16` BF16 MMA, 1-dispatch in-threadgroup split-K MMA (`mk_bf16_mma_m8n8_intg_splitk`, `S=4`), and `mk_bf16_controller_merge_mma`.
+- **Hybrid Dual-Table `bm=4` Grouped MoE:** `mk_moe_finish_tiles<2u>` emits both `quad` (`n_cur in 1..4`) and secondary `pair` (`n_cur in 1..2`) tile tables in zero extra dispatches so `down_nv8_quad`, `up_mx_quad`, and `down_mx_quad` use 4-row quad tiling while `up_nv16_quad` reads the pair table.
+- **Early async commits, encoder cache & recalibrated `D-cut`:** Early async command-buffer flushes (`100, 600` dispatches), Metal pipeline/buffer binding deduplication in [`src/metal.m`](src/metal.m), and recalibrated `DCutState` verify latency curves in [`src/mega/dflash2.zig`](src/mega/dflash2.zig).
+- **Native Inkling 2 Mini Vision Encoder (PR #3):** Native Metal vision tower ([`src/mega/inkling_vision.metal`](src/mega/inkling_vision.metal), [`src/mega/inkling_vision.zig`](src/mega/inkling_vision.zig), [`src/image.m`](src/image.m)) wired across `nano run` / `nano chat` (`--image`, `--max-image-tokens`), `nano session`, `tools/inkling_adapter.py`, and [`include/nano.h`](include/nano.h).
+
 See [`src/mega/presets/inkling.json`](src/mega/presets/inkling.json), the MAP-Elites QD grid across 4K/16K/32K in [`benchmarks/inkling-qd/elites.md`](benchmarks/inkling-qd/elites.md), the Lean 4 contracts in [`proofs/Inkling.lean`](proofs/Inkling.lean) (`59` public / `65` total theorems) and [`proofs/Speculative.lean`](proofs/Speculative.lean) (`17` theorems), and [`docs/MEGAKERNEL.md`](docs/MEGAKERNEL.md).
 
 **Parity & limits:** `inkling.json` preserves exact greedy token parity across `bf16_verify_mma` + `dflash_dcut` (`0` parity failures across Suite A and Suite B `32K/64K/131K`), is bit-identical (`max_abs = 0.0`) on `bf16_verify_mma=false` to pre-Qwegn `megakernel-v1` across `cake_toks` (`feed=1, 8`), `real_512` (`feed=512`, `560/560` top-1, `32/32` greedy), and `long_real` (`feed=512`, `568/568` top-1, `32/32` greedy), matches `64/64` greedy tokens on `cake_toks` against baseline, and passes [`tools/nano_inkling_attention_check.py`](tools/nano_inkling_attention_check.py) (`24/24` top-1 agreement across six arm pairs). Native `--draft` DFlash 2 speculative decoding and the native `inkling2_vision` image encoder (`--image` / `--max-image-tokens` in `nano run`/`chat`, `images` in `nano session`, OpenAI `image_url` in `tools/inkling_adapter.py`, and `nano_generate_multimodal` in `include/nano.h`) are wired; the checkpoint's bundled `mtp.safetensors` drafter remains separate.
