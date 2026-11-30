@@ -1125,10 +1125,18 @@ pub const Engine = struct {
     /// Run tokens.len (<= batch) consecutive positions. Head ops (final norm,
     /// vocabulary projection, argmax) run only for rows [out_first, tokens.len).
     pub fn forward(self: *Engine, tokens: []const u32, out_first: u32) !void {
-        return self.forwardTraced(tokens, out_first, null);
+        return self.forwardTracedImpl(tokens, out_first, null, true);
+    }
+
+    pub fn forwardAsync(self: *Engine, tokens: []const u32, out_first: u32) !void {
+        return self.forwardTracedImpl(tokens, out_first, null, false);
     }
 
     pub fn forwardTraced(self: *Engine, tokens: []const u32, out_first: u32, trace: ?Trace) !void {
+        return self.forwardTracedImpl(tokens, out_first, trace, true);
+    }
+
+    fn forwardTracedImpl(self: *Engine, tokens: []const u32, out_first: u32, trace: ?Trace, wait_finish: bool) !void {
         const T: u32 = @intCast(tokens.len);
         if (self.failed) return error.EngineNeedsReset;
         if (T == 0 or T > self.batch) return error.InvalidBatchLength;
@@ -1159,7 +1167,7 @@ pub const Engine = struct {
         // decode climb 2 (knob d2_gate): single-row forwards with logits go gated;
         // anything else first settles a forward waiting at the gate.
         if (self.d2_gate_buf != null) {
-            if (T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null) return d2GatedForward(self, tokens[0]);
+            if (wait_finish and T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null) return d2GatedForward(self, tokens[0]);
             try self.d2Settle();
             self.d2_last = null;
         }
@@ -1187,7 +1195,7 @@ pub const Engine = struct {
         const early2_at: u64 = 600;
         var flushed_early: u32 = 0;
         var new_chunk = false;
-        errdefer if (flushed_early > 0 and gpu.pending(self.ctx) != 0) gpu.drain(self.ctx, 0) catch {};
+        errdefer if ((flushed_early > 0 or !wait_finish) and gpu.pending(self.ctx) != 0) gpu.drain(self.ctx, 0) catch {};
         var skipped_barrier = false;
         var embed_override_done = false;
         for (self.steps, 0..) |step, step_i| {
@@ -1370,12 +1378,16 @@ pub const Engine = struct {
         }
         const t_encoded = io.now() catch 0; // decode climb 2
         if (trace == null and self.tap == null) {
-            const verify_spin = self.knobs.d2_spin;
-            if (flushed_early > 0 or verify_spin) {
-                try gpu.finishWait(self.ctx, verify_spin, null);
-                if (gpu.pending(self.ctx) != 0) try gpu.drain(self.ctx, 0);
+            if (!wait_finish) {
+                try gpu.flushAsync(self.ctx);
             } else {
-                try self.ctx.finish();
+                const verify_spin = self.knobs.d2_spin;
+                if (flushed_early > 0 or verify_spin) {
+                    try gpu.finishWait(self.ctx, verify_spin, null);
+                    if (gpu.pending(self.ctx) != 0) try gpu.drain(self.ctx, 0);
+                } else {
+                    try self.ctx.finish();
+                }
             }
         } else {
             try self.ctx.finish();
@@ -1488,6 +1500,11 @@ pub const Engine = struct {
         if (gpu.pending(self.ctx) > @intFromBool(self.d2_ahead != null)) try gpu.drain(self.ctx, @intFromBool(self.d2_ahead != null));
         const w = self.words(self.program.logits);
         return self.arena.floats()[w.off + row * w.stride ..][0..self.program.logits.width];
+    }
+    /// Arena word layout `(off, stride)` for GPU argmax token ids per row.
+    pub fn nextTokenView(self: *const Engine) struct { off: u32, stride: u32 } {
+        const w = self.words(self.program.next);
+        return .{ .off = w.off, .stride = w.stride };
     }
     /// GPU argmax of batch row `row`; non-finite logits are an error.
     pub fn next(self: *const Engine, row: u32) !u32 {

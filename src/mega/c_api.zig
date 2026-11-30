@@ -8,6 +8,7 @@ const chat = @import("chat.zig");
 const tokenizer = @import("tokenizer.zig");
 const inkling2_loop = @import("inkling2_loop.zig");
 const inkling_vision = @import("inkling_vision.zig");
+const dflash2 = @import("dflash2.zig");
 const session_mod = @import("session.zig");
 const io = @import("io.zig");
 const Knobs = @import("knobs.zig").Knobs;
@@ -16,7 +17,7 @@ const metal = @import("weights").metal;
 pub const std_options_debug_threaded_io: ?*std.Io.Threaded = if (builtin.os.tag == .ios) null else std.Io.Threaded.global_single_threaded;
 pub const std_options_debug_io: std.Io = if (builtin.os.tag == .ios) io.ios_debug_io else std.Io.Threaded.global_single_threaded.io();
 
-const version_str: [*:0]const u8 = "0.2.0";
+const version_str: [*:0]const u8 = "0.3.3";
 const lfm_ios_preset = @embedFile("presets/lfm-ios.json");
 const exact_preset = @embedFile("presets/exact.json");
 const mlx_preset = @embedFile("presets/mlx-prefill.json");
@@ -69,6 +70,7 @@ pub const NanoSession = struct {
     load_arena: *std.heap.ArenaAllocator,
     loaded: *loader.Loaded,
     vision: ?inkling_vision.VisionEncoder = null,
+    draft: ?*dflash2.Draft = null,
     tok: ?tokenizer.Tokenizer,
     template: ?chat.Template,
     model_type: [:0]u8,
@@ -84,9 +86,18 @@ pub export fn nano_last_error() callconv(.c) [*:0]const u8 {
     return @ptrCast(&last_error_buf);
 }
 
-fn selectKnobs(a: std.mem.Allocator, config: ?*const NanoConfig) !Knobs {
-    const default_preset = if (builtin.os.tag == .ios) "lfm-ios" else "exact";
-    const preset_name = if (config) |c| (if (c.preset) |p| std.mem.span(p) else default_preset) else default_preset;
+fn selectKnobs(a: std.mem.Allocator, dir: []const u8, config: ?*const NanoConfig) !Knobs {
+    const explicit_preset: ?[]const u8 = if (config) |c| (if (c.preset) |p| std.mem.span(p) else null) else null;
+    var preset_name: []const u8 = explicit_preset orelse if (builtin.os.tag == .ios) "lfm-ios" else "exact";
+    if (explicit_preset == null and builtin.os.tag != .ios) {
+        if (std.fs.path.join(a, &.{ dir, "config.json" })) |cfg_path| {
+            if (loader.readFile(a, cfg_path)) |cfg_bytes| {
+                if (exec.modelType(a, cfg_bytes)) |mt| {
+                    if (std.mem.eql(u8, mt, "inkling2_loop")) preset_name = "inkling";
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+    }
     const json_bytes: []const u8 = if (std.mem.eql(u8, preset_name, "lfm-ios"))
         lfm_ios_preset
     else if (std.mem.eql(u8, preset_name, "exact"))
@@ -137,7 +148,7 @@ pub export fn nano_open(checkpoint_dir: ?[*:0]const u8, config: ?*const NanoConf
     const context: u32 = if (config) |c| (if (c.context != 0) c.context else default_ctx) else default_ctx;
     const use_tokenizer: bool = if (config) |c| c.use_tokenizer != 0 else true;
 
-    const knobs = selectKnobs(a, config) catch |err| {
+    const knobs = selectKnobs(a, dir, config) catch |err| {
         if (last_error_buf[0] == 0) setErrorFmt("knobs error: {s}", .{@errorName(err)});
         return null;
     };
@@ -230,6 +241,7 @@ pub export fn nano_close(session: ?*NanoSession) callconv(.c) void {
     const s = session orelse return;
     const gpa = s.gpa;
     const load_arena = s.load_arena;
+    if (s.draft) |d| d.deinit();
     if (s.vision) |*v| v.deinit();
     if (s.tok) |*t| t.deinit();
     gpa.free(s.model_type);
@@ -256,6 +268,53 @@ pub export fn nano_has_vision(session: ?*const NanoSession) callconv(.c) c_int {
     return if (s.vision != null) 1 else 0;
 }
 
+pub export fn nano_attach_draft(session: ?*NanoSession, draft_dir: ?[*:0]const u8) callconv(.c) c_int {
+    clearError();
+    const s = session orelse {
+        setError("session is null");
+        return -1;
+    };
+    const raw_ptr = draft_dir orelse {
+        if (s.draft) |d| {
+            d.deinit();
+            s.draft = null;
+        }
+        return 0;
+    };
+    const dir = std.mem.span(raw_ptr);
+    if (dir.len == 0) {
+        if (s.draft) |d| {
+            d.deinit();
+            s.draft = null;
+        }
+        return 0;
+    }
+    if (s.loaded.engine.batch < 8 and s.loaded.engine.context >= 8) {
+        setError("draft requires batch >= 8");
+        return -1;
+    }
+    s.loaded.engine.d2Settle() catch |err| {
+        setErrorFmt("engine settle failed: {s}", .{@errorName(err)});
+        return -1;
+    };
+    const new_draft = dflash2.Draft.init(s.gpa, &s.loaded.engine, dir) catch |err| {
+        if (err == error.MetalFailure) {
+            setErrorFmt("cannot load draft \"{s}\": MetalFailure ({s})", .{ dir, metal.lastError() });
+        } else {
+            setErrorFmt("cannot load draft \"{s}\": {s}", .{ dir, @errorName(err) });
+        }
+        return -1;
+    };
+    if (s.draft) |old| old.deinit();
+    s.draft = new_draft;
+    return 0;
+}
+
+pub export fn nano_has_draft(session: ?*const NanoSession) callconv(.c) c_int {
+    const s = session orelse return 0;
+    return if (s.draft != null) 1 else 0;
+}
+
 pub export fn nano_reset(session: ?*NanoSession) callconv(.c) c_int {
     clearError();
     const s = session orelse {
@@ -263,6 +322,7 @@ pub export fn nano_reset(session: ?*NanoSession) callconv(.c) c_int {
         return -1;
     };
     s.loaded.engine.reset();
+    if (s.draft) |d| d.reset();
     return 0;
 }
 
@@ -296,6 +356,116 @@ fn generateWithVision(
     const engine = &s.loaded.engine;
     const disp_before = s.loaded.ctx.stats().dispatches;
     const t_start = io.now() catch 0;
+
+    if (s.draft) |d| {
+        const DraftStreamCtx = struct {
+            s: *NanoSession,
+            stream: *tokenizer.Stream,
+            piece: *std.ArrayList(u8),
+            cb: NanoTokenCallback,
+            user_data: ?*anyopaque,
+            generated: u32 = 0,
+            stopped: bool = false,
+            failed: bool = false,
+
+            fn onToken(ctx_ptr: *anyopaque, tok: u32, is_eos: bool) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                if (self.stopped or self.failed) return;
+                self.generated += 1;
+                self.piece.clearRetainingCapacity();
+                if (!is_eos) {
+                    if (self.s.tok) |*t| {
+                        self.stream.push(self.s.gpa, t, tok, true, self.piece) catch |err| {
+                            self.failed = true;
+                            return err;
+                        };
+                    }
+                } else {
+                    self.stream.finish(self.s.gpa, self.piece) catch |err| {
+                        self.failed = true;
+                        return err;
+                    };
+                }
+                if (self.cb) |callback| {
+                    const p_ptr: [*]const u8 = if (self.piece.items.len > 0) self.piece.items.ptr else "".ptr;
+                    if (callback(tok, p_ptr, self.piece.items.len, self.user_data) != 0) {
+                        self.stopped = true;
+                    }
+                }
+            }
+
+            fn shouldStop(ctx_ptr: *anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                return self.stopped or self.failed;
+            }
+        };
+
+        const pf = d.prefillWithVision(engine, prompt, vis) catch |err| {
+            setErrorFmt("draft prefill failed: {s}", .{@errorName(err)});
+            return -1;
+        };
+        const t_prefill = io.now() catch t_start;
+
+        var stream: tokenizer.Stream = .{};
+        defer stream.deinit(s.gpa);
+        var piece: std.ArrayList(u8) = .empty;
+        defer piece.deinit(s.gpa);
+
+        var dctx: DraftStreamCtx = .{
+            .s = s,
+            .stream = &stream,
+            .piece = &piece,
+            .cb = cb,
+            .user_data = user_data,
+        };
+        var t_first = t_prefill;
+        var t_last = t_prefill;
+
+        if (max_tokens > 0) {
+            const first_id = engine.next(pf.last_row) catch |err| {
+                setErrorFmt("decode next failed: {s}", .{@errorName(err)});
+                return -1;
+            };
+            const out_buf = s.gpa.alloc(u32, max_tokens) catch {
+                setError("out of memory allocating draft output");
+                return -1;
+            };
+            defer s.gpa.free(out_buf);
+            t_first = io.now() catch t_prefill;
+            const res = d.decodeGreedy(engine, first_id, out_buf, .{
+                .stop_on_eos = true,
+                .commit_all = true,
+                .stream = .{ .ctx = &dctx, .on_token = DraftStreamCtx.onToken, .should_stop = DraftStreamCtx.shouldStop },
+            }) catch |err| {
+                setErrorFmt("draft decode failed: {s}", .{@errorName(err)});
+                return -1;
+            };
+            t_last = io.now() catch t_first;
+            if (!res.eos and !res.interrupted and !dctx.stopped and dctx.generated == max_tokens) {
+                piece.clearRetainingCapacity();
+                stream.finish(s.gpa, &piece) catch {};
+                if (piece.items.len > 0) {
+                    if (cb) |callback| {
+                        _ = callback(0, piece.items.ptr, piece.items.len, user_data);
+                    }
+                }
+            }
+        }
+
+        if (out_stats) |st| {
+            const disp_after = s.loaded.ctx.stats().dispatches;
+            st.* = .{
+                .prompt_tokens = @intCast(prompt.len),
+                .generated_tokens = dctx.generated,
+                .position = engine.position,
+                .load_ms = s.load_ms,
+                .prefill_ms = (t_prefill - t_start) * 1000.0,
+                .decode_ms = if (dctx.generated > 1) (t_last - t_first) * 1000.0 else 0.0,
+                .dispatches = disp_after - disp_before,
+            };
+        }
+        return 0;
+    }
 
     var i: usize = 0;
     var row: u32 = 0;

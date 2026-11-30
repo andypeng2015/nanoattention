@@ -121,6 +121,8 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         if (input.profile_decode and rep == input.repeats) try engine.ctx.beginProfile();
         const t1 = try io.now();
         var detail: [3]f64 = @splat(0); // decode climb 2: encode, wait, GPU seconds
+        var draft_verify_gpu_s: f64 = 0;
+        var draft_gpu_s: f64 = 0;
         if (draft) |d| {
             const gen = try a.alloc(u32, decode.len);
             const res = try d.decodeGreedy(engine, predictions[0], gen, .{ .stop_on_eos = false, .commit_all = true });
@@ -128,6 +130,8 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
             spec_batches = res.batches;
             spec_proposed = res.proposed;
             spec_accepted = res.accepted;
+            draft_verify_gpu_s = res.verify_gpu_seconds;
+            draft_gpu_s = res.draft_gpu_seconds;
             if (decode.len > 0) {
                 for (1..decode.len) |idx| {
                     predictions[idx] = gen[idx];
@@ -149,10 +153,22 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         }
         const t2 = try io.now();
         try engine.d2Settle(); // decode climb 2 (d2_gate): nothing left at the gate before the next run
-        if (input.decode_detail and draft == null and rep == input.repeats and decode.len > 0) {
-            const n: f64 = @floatFromInt(decode.len);
-            const us = 1e6 / n;
-            std.debug.print("{{\"type\":\"nano_decode_detail\",\"prompt_tokens\":{d},\"wall_us\":{d:.2},\"encode_us\":{d:.2},\"wait_us\":{d:.2},\"gpu_us\":{d:.2},\"other_us\":{d:.2},\"gate_redos\":{d},\"dispatches\":{d:.1}}}\n", .{ input.prompt_tokens, (t2 - t1) * us, detail[0] * us, detail[1] * us, detail[2] * us, (t2 - t1 - detail[0] - detail[1]) * us, engine.d2_redos, @as(f64, @floatFromInt(decode_dispatches)) / n });
+        if (input.decode_detail and rep == input.repeats) {
+            if (draft != null and spec_batches > 0) {
+                const nb: f64 = @floatFromInt(spec_batches);
+                const ms = 1e3 / nb;
+                const wall_ms = (t2 - t1) * ms;
+                const v_ms = draft_verify_gpu_s * ms;
+                const d_ms = draft_gpu_s * ms;
+                std.debug.print(
+                    "{{\"type\":\"nano_draft_decode_detail\",\"prompt_tokens\":{d},\"batches\":{d},\"wall_ms_per_cycle\":{d:.3},\"verify_gpu_ms_per_cycle\":{d:.3},\"draft_gpu_ms_per_cycle\":{d:.3},\"bubble_ms_per_cycle\":{d:.3},\"dispatches_per_cycle\":{d:.1}}}\n",
+                    .{ input.prompt_tokens, spec_batches, wall_ms, v_ms, d_ms, wall_ms - v_ms - d_ms, @as(f64, @floatFromInt(decode_dispatches)) / nb },
+                );
+            } else if (draft == null and decode.len > 0) {
+                const n: f64 = @floatFromInt(decode.len);
+                const us = 1e6 / n;
+                std.debug.print("{{\"type\":\"nano_decode_detail\",\"prompt_tokens\":{d},\"wall_us\":{d:.2},\"encode_us\":{d:.2},\"wait_us\":{d:.2},\"gpu_us\":{d:.2},\"other_us\":{d:.2},\"gate_redos\":{d},\"dispatches\":{d:.1}}}\n", .{ input.prompt_tokens, (t2 - t1) * us, detail[0] * us, detail[1] * us, detail[2] * us, (t2 - t1 - detail[0] - detail[1]) * us, engine.d2_redos, @as(f64, @floatFromInt(decode_dispatches)) / n });
+            }
         }
         if (rep == 0) {
             checksum = sum;

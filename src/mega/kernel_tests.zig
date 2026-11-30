@@ -5527,3 +5527,508 @@ test "df_attention_gqa4_mma_keys and merge match df_attention_gqa4 across short 
         try testing.expect(max_diff < 3e-3);
     }
 }
+
+test "df_accept_and_prepare computes acc, kept, bonus clamping, and next block tokens" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    const target_arena = try ctx.alloc(128);
+    defer target_arena.deinit();
+    const out_tokens = try ctx.alloc(32);
+    defer out_tokens.deinit();
+    const draft_arena = try ctx.alloc(64);
+    defer draft_arena.deinit();
+    const pipe_state = try ctx.alloc(16);
+    defer pipe_state.deinit();
+
+    const ta = target_arena.structs(u32);
+    const ot = out_tokens.structs(u32);
+    const da = draft_arena.structs(u32);
+    const ps = pipe_state.structs(u32);
+
+    const vocab: u32 = 1000;
+    const mask_id: u32 = 999;
+    const target_x: u32 = 11;
+    const target_xs: u32 = 4;
+    const draft_y: u32 = 5;
+    const next_b: u32 = 8;
+
+    const Case = struct {
+        ctx_pos: u32,
+        verify_size: u32,
+        draft_toks: []const u32,
+        target_toks: []const u32,
+        exp_acc: u32,
+        exp_bonus: u32,
+    };
+    const cases = [_]Case{
+        .{ .ctx_pos = 100, .verify_size = 8, .draft_toks = &.{ 10, 20, 30, 40, 50, 60, 70 }, .target_toks = &.{ 99, 20, 30, 40, 50, 60, 70, 80 }, .exp_acc = 0, .exp_bonus = 99 },
+        .{ .ctx_pos = 250, .verify_size = 6, .draft_toks = &.{ 11, 22, 33, 44, 55 }, .target_toks = &.{ 11, 22, 77, 44, 55, 66 }, .exp_acc = 2, .exp_bonus = 77 },
+        .{ .ctx_pos = 512, .verify_size = 8, .draft_toks = &.{ 1, 2, 3, 4, 5, 6, 7 }, .target_toks = &.{ 1, 2, 3, 4, 5, 6, 7, 888 }, .exp_acc = 7, .exp_bonus = 888 },
+        .{ .ctx_pos = 777, .verify_size = 1, .draft_toks = &.{}, .target_toks = &.{42}, .exp_acc = 0, .exp_bonus = 42 },
+        .{ .ctx_pos = 900, .verify_size = 4, .draft_toks = &.{ 5, 6, 7 }, .target_toks = &.{ 5, 6, 1234, 8 }, .exp_acc = 2, .exp_bonus = 0 },
+    };
+
+    for (cases) |tc| {
+        @memset(ta, 0xDEAD_BEEF);
+        @memset(ot, 0xDEAD_BEEF);
+        @memset(da, 0xDEAD_BEEF);
+        @memset(ps, 0xDEAD_BEEF);
+
+        ot[0] = 555;
+        for (tc.draft_toks, 0..) |dt, idx| ot[1 + idx] = dt;
+        for (tc.target_toks, 0..) |tt, idx| ta[target_x + idx * target_xs] = tt;
+
+        var p: gpu.Params = .{
+            .rows = tc.verify_size,
+            .n = next_b,
+            .m = vocab,
+            .pos = tc.ctx_pos,
+            .x = target_x,
+            .xs = target_xs,
+            .y = draft_y,
+            .pad_k = mask_id,
+        };
+        try gpu.dispatch(ctx, "df_accept_and_prepare", &.{ target_arena, out_tokens, draft_arena, pipe_state }, &p, 32, 32);
+        try ctx.finish();
+
+        const exp_kept = tc.exp_acc + 1;
+        try testing.expectEqual(tc.ctx_pos + exp_kept, ps[0]);
+        try testing.expectEqual(tc.exp_bonus, ps[1]);
+        try testing.expectEqual(tc.exp_acc, ps[2]);
+        try testing.expectEqual(exp_kept, ps[3]);
+        try testing.expectEqual(tc.exp_bonus, da[draft_y]);
+        for (1..next_b) |i| try testing.expectEqual(mask_id, da[draft_y + i]);
+    }
+}
+
+test "single-sync _dyn kernels match static kernels 0-ULP bit-for-bit" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var prng = rng(0x51C6_D701);
+    const rand = prng.random();
+
+    const pipe_state = try ctx.alloc(16);
+    defer pipe_state.deinit();
+    const ps = pipe_state.structs(u32);
+
+    // 1. df_rmsnorm_rope vs df_rmsnorm_rope_dyn
+    {
+        const rows: u32 = 8;
+        const heads: u32 = 16;
+        const dim: u32 = 128;
+        const width = heads * dim;
+
+        const w_buf = try ctx.alloc(dim / 2);
+        defer w_buf.deinit();
+        const rope_tables = try ctx.alloc(dim / 2);
+        defer rope_tables.deinit();
+        const a_ref = try ctx.alloc(rows * width);
+        defer a_ref.deinit();
+        const a_dyn = try ctx.alloc(rows * width);
+        defer a_dyn.deinit();
+
+        const wu = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(w_buf.floats()));
+        for (0..dim) |i| wu[i] = bf16(0.5 + rand.floatNorm(f32) * 0.25);
+        const rt = rope_tables.floats();
+        for (0..dim / 2) |j| rt[j] = @floatCast(1.0 / std.math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * j)) / 128.0));
+
+        const rf = a_ref.floats();
+        const df = a_dyn.floats();
+        const ru = a_ref.structs(u32);
+        const du = a_dyn.structs(u32);
+        for ([_]u32{ 128, 2052, 3990 }) |ctx_pos| {
+            for (0..rows * width) |i| {
+                const v = rand.floatNorm(f32) * 0.5;
+                rf[i] = v;
+                df[i] = v;
+            }
+            ps[0] = ctx_pos;
+            var p: gpu.Params = .{
+                .w = 0,
+                .dtype = 2,
+                .rows = rows,
+                .row0 = 0,
+                .pos = ctx_pos,
+                .x = 0,
+                .xs = width,
+                .heads = heads,
+                .dim = dim,
+                .rot = dim,
+                .z = 0,
+                .eps = 1e-6,
+            };
+            var pd = p;
+            pd.pos = 0xDEAD_BEEF;
+            try gpu.dispatch(ctx, "df_rmsnorm_rope", &.{ w_buf, a_ref, rope_tables }, &p, ((@as(usize, rows) * heads + 3) / 4) * 128, 128);
+            try gpu.dispatch(ctx, "df_rmsnorm_rope_dyn", &.{ w_buf, a_dyn, rope_tables, pipe_state }, &pd, ((@as(usize, rows) * heads + 3) / 4) * 128, 128);
+            try ctx.finish();
+            for (0..rows * width) |i| try testing.expectEqual(ru[i], du[i]);
+        }
+    }
+
+    // 2. df_attention_gqa4[_mma_keys] vs _dyn with window + block_size (non-pow2 ring_cap = 2056)
+    {
+        const B: u32 = 8;
+        const Hq: u32 = 16;
+        const Hkv: u32 = 4;
+        const D: u32 = 128;
+        const q_dim = Hq * D;
+        const kv_dim = Hkv * D;
+        const window: u32 = 2048;
+        const cap: u32 = 2056;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+        const q_off: u32 = 0;
+        const k_off: u32 = B * q_dim;
+        const v_off: u32 = k_off + B * kv_dim;
+        const o1_off: u32 = v_off + B * kv_dim;
+        const o2_off: u32 = o1_off + B * q_dim;
+        const ab = try ctx.alloc(o2_off + B * q_dim);
+        defer ab.deinit();
+        const k_ring = try ctx.alloc((cap * kv_dim + 1) / 2);
+        defer k_ring.deinit();
+        const v_ring = try ctx.alloc((cap * kv_dim + 1) / 2);
+        defer v_ring.deinit();
+        const p_ref = try ctx.alloc(16 * Hq * B * 132);
+        defer p_ref.deinit();
+        const p_dyn = try ctx.alloc(16 * Hq * B * 132);
+        defer p_dyn.deinit();
+
+        const af = ab.floats();
+        const au = ab.structs(u32);
+        const kr_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(k_ring.floats()));
+        const vr_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(v_ring.floats()));
+        for (0..@as(usize, cap) * kv_dim) |i| {
+            kr_u16[i] = bf16(rand.floatNorm(f32) * 0.3);
+            vr_u16[i] = bf16(rand.floatNorm(f32) * 0.3);
+        }
+        for (0..@as(usize, B) * q_dim) |i| af[q_off + i] = rand.floatNorm(f32) * 0.3;
+        for (0..@as(usize, B) * kv_dim) |i| {
+            af[k_off + i] = rand.floatNorm(f32) * 0.3;
+            af[v_off + i] = rand.floatNorm(f32) * 0.3;
+        }
+
+        for ([_]u32{ 128, 2052, 3990 }) |ctx_pos| {
+            const min_ctx_start: u32 = if (ctx_pos + 1 > window) ctx_pos + 1 - window else 0;
+            const span = (ctx_pos - min_ctx_start) + B;
+            const stripes = @min(@as(u32, 16), @max(@as(u32, 1), (span + 15) / 16));
+            ps[0] = ctx_pos;
+
+            var ap_ref: gpu.Params = .{
+                .rows = B,
+                .pos = ctx_pos,
+                .heads = Hq,
+                .kv_heads = Hkv,
+                .dim = D,
+                .window = window,
+                .capacity = cap,
+                .taps = stripes,
+                .scale = scale,
+                .x = q_off,
+                .xs = q_dim,
+                .y = k_off,
+                .ys = kv_dim,
+                .z = v_off,
+                .zs = kv_dim,
+                .every = o1_off,
+                .pad_k = q_dim,
+            };
+            var ap_dyn = ap_ref;
+            ap_dyn.pos = 0xDEAD_BEEF;
+            ap_dyn.every = o2_off;
+            @memset(af[o1_off .. o2_off + B * q_dim], 0);
+            try gpu.dispatch(ctx, "df_attention_gqa4", &.{ ab, k_ring, v_ring }, &ap_ref, @as(usize, B) * Hkv * 256, 256);
+            try gpu.dispatch(ctx, "df_attention_gqa4_dyn", &.{ ab, k_ring, v_ring, pipe_state }, &ap_dyn, @as(usize, B) * Hkv * 256, 256);
+            try ctx.finish();
+            for (0..@as(usize, B) * q_dim) |i| try testing.expectEqual(au[o1_off + i], au[o2_off + i]);
+
+            if (span >= 256) {
+                @memset(p_ref.floats(), 0);
+                @memset(p_dyn.floats(), 0);
+                try gpu.dispatch(ctx, "df_attention_gqa4_mma_keys", &.{ ab, k_ring, v_ring, p_ref }, &ap_ref, @as(usize, Hkv) * stripes * 128, 128);
+                try gpu.dispatch(ctx, "df_attention_gqa4_mma_keys_dyn", &.{ ab, k_ring, v_ring, p_dyn, pipe_state }, &ap_dyn, @as(usize, Hkv) * stripes * 128, 128);
+                try ctx.finish();
+                const pr = p_ref.structs(u32);
+                const pd = p_dyn.structs(u32);
+                for (0..@as(usize, B) * Hq * stripes * 132) |i| try testing.expectEqual(pr[i], pd[i]);
+            }
+        }
+    }
+
+    // 3. df_select_path vs df_select_path_dyn (kind = 1)
+    {
+        const rows: u32 = 7;
+        const vocab: u32 = 32;
+        const rank: u32 = 32;
+        const top_k: u32 = 8;
+        const anchor: u32 = 13;
+        const h_sel = try ctx.alloc(rows * rank);
+        defer h_sel.deinit();
+        const pred_cb = try ctx.alloc((vocab * rank + 1) / 2);
+        defer pred_cb.deinit();
+        const succ_cb = try ctx.alloc((vocab * rank + 1) / 2);
+        defer succ_cb.deinit();
+        const top_v = try ctx.alloc(rows * (top_k + 1));
+        defer top_v.deinit();
+        const top_i = try ctx.alloc(rows * top_k);
+        defer top_i.deinit();
+        const out_ref = try ctx.alloc(2 * (1 + rows));
+        defer out_ref.deinit();
+        const out_dyn = try ctx.alloc(2 * (1 + rows));
+        defer out_dyn.deinit();
+
+        for (h_sel.floats()) |*v| v.* = rand.floatNorm(f32) * 0.4;
+        const pu = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(pred_cb.floats()));
+        const su = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(succ_cb.floats()));
+        for (pu) |*v| v.* = bf16(rand.floatNorm(f32) * 0.3);
+        for (su) |*v| v.* = bf16(rand.floatNorm(f32) * 0.3);
+        const tv = top_v.floats();
+        const ti = top_i.structs(u32);
+        for (0..rows) |r| {
+            for (0..top_k) |k| {
+                tv[r * top_k + k] = 5.0 - @as(f32, @floatFromInt(k)) * 0.4 + rand.floatNorm(f32) * 0.2;
+                ti[r * top_k + k] = @intCast((r * 7 + k * 3) % vocab);
+            }
+            tv[rows * top_k + r] = -2.0;
+        }
+        ps[1] = anchor;
+        const p_ref: gpu.Params = .{ .rows = rows, .n = rank, .m = top_k, .pos = anchor, .x = 0, .xs = rank, .dtype = 2, .kind = 1, .eps = 30.0 };
+        var p_dyn = p_ref;
+        p_dyn.pos = 0xDEAD_BEEF;
+        try gpu.dispatch(ctx, "df_select_path", &.{ h_sel, pred_cb, succ_cb, top_v, top_i, out_ref }, &p_ref, 512, 512);
+        try gpu.dispatch(ctx, "df_select_path_dyn", &.{ h_sel, pred_cb, succ_cb, top_v, top_i, out_dyn, pipe_state }, &p_dyn, 512, 512);
+        try ctx.finish();
+
+        const or_u = out_ref.structs(u32);
+        const od_u = out_dyn.structs(u32);
+        for (0..2 * (1 + rows)) |i| try testing.expectEqual(or_u[i], od_u[i]);
+    }
+}
+
+test "single-sync split-wait pipeline (flushAsync + finishWaitSplit + _dyn chain) matches sync bit-for-bit" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+
+    var prng = rng(0x51A6_5917);
+    const rand = prng.random();
+
+    const B: u32 = 8;
+    const P: u32 = B - 1;
+    const Hq: u32 = 16;
+    const Hkv: u32 = 4;
+    const D: u32 = 128;
+    const q_dim = Hq * D;
+    const kv_dim = Hkv * D;
+    const window: u32 = 2048;
+    const cap: u32 = 2056;
+    const old_pos: u32 = 2052;
+    const exp_acc: u32 = 2;
+    const exp_kept: u32 = 3;
+    const exp_pos: u32 = old_pos + exp_kept; // 2055 (triggers non-pow2 ring wrap)
+    const exp_bonus: u32 = 17;
+    const mask_id: u32 = 1999;
+    const vocab: u32 = 256;
+    const top_k: u32 = 8;
+    const shards: u32 = 4;
+    const rank: u32 = 32;
+
+    const target_arena = try ctx.alloc(64);
+    defer target_arena.deinit();
+    const draft_arena = try ctx.alloc(32);
+    defer draft_arena.deinit();
+    const prev_out = try ctx.alloc(2 * B);
+    defer prev_out.deinit();
+    const pipe_state = try ctx.alloc(16);
+    defer pipe_state.deinit();
+    const rope_w = try ctx.alloc(D / 2);
+    defer rope_w.deinit();
+    const rope_tables = try ctx.alloc(D / 2);
+    defer rope_tables.deinit();
+
+    const k_off: u32 = B * q_dim;
+    const v_off: u32 = k_off + B * kv_dim;
+    const o_off: u32 = v_off + B * kv_dim;
+    const ab_ref = try ctx.alloc(o_off + B * q_dim);
+    defer ab_ref.deinit();
+    const ab_dyn = try ctx.alloc(o_off + B * q_dim);
+    defer ab_dyn.deinit();
+    const k_ring = try ctx.alloc((cap * kv_dim + 1) / 2);
+    defer k_ring.deinit();
+    const v_ring = try ctx.alloc((cap * kv_dim + 1) / 2);
+    defer v_ring.deinit();
+    const p_ref = try ctx.alloc(16 * Hq * B * 132);
+    defer p_ref.deinit();
+    const p_dyn = try ctx.alloc(16 * Hq * B * 132);
+    defer p_dyn.deinit();
+
+    const logits = try ctx.alloc(P * vocab);
+    defer logits.deinit();
+    const part_v = try ctx.alloc(P * shards * (top_k + 2));
+    defer part_v.deinit();
+    const part_i = try ctx.alloc(P * shards * top_k);
+    defer part_i.deinit();
+    const top_v = try ctx.alloc(P * (top_k + 1));
+    defer top_v.deinit();
+    const top_i = try ctx.alloc(P * top_k);
+    defer top_i.deinit();
+    const h_sel = try ctx.alloc(P * rank);
+    defer h_sel.deinit();
+    const pred_cb = try ctx.alloc((vocab * rank + 1) / 2);
+    defer pred_cb.deinit();
+    const succ_cb = try ctx.alloc((vocab * rank + 1) / 2);
+    defer succ_cb.deinit();
+    const next_out_ref = try ctx.alloc(2 * B);
+    defer next_out_ref.deinit();
+    const next_out_dyn = try ctx.alloc(2 * B);
+    defer next_out_dyn.deinit();
+
+    const rw_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(rope_w.floats()));
+    for (0..D) |i| rw_u16[i] = bf16(0.5 + rand.floatNorm(f32) * 0.25);
+    const rt = rope_tables.floats();
+    for (0..D / 2) |j| rt[j] = @floatCast(1.0 / std.math.pow(f64, 10000.0, @as(f64, @floatFromInt(2 * j)) / 128.0));
+
+    const kr_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(k_ring.floats()));
+    const vr_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(v_ring.floats()));
+    for (0..@as(usize, cap) * kv_dim) |i| {
+        kr_u16[i] = bf16(rand.floatNorm(f32) * 0.3);
+        vr_u16[i] = bf16(rand.floatNorm(f32) * 0.3);
+    }
+
+    const abr = ab_ref.floats();
+    const abd = ab_dyn.floats();
+    for (0..@as(usize, B) * q_dim) |i| {
+        const v = rand.floatNorm(f32) * 0.4;
+        abr[i] = v;
+        abd[i] = v;
+    }
+    for (0..@as(usize, B) * kv_dim) |i| {
+        const kv = rand.floatNorm(f32) * 0.3;
+        const vv = rand.floatNorm(f32) * 0.3;
+        abr[k_off + i] = kv;
+        abd[k_off + i] = kv;
+        abr[v_off + i] = vv;
+        abd[v_off + i] = vv;
+    }
+    for (logits.floats()) |*v| v.* = rand.floatNorm(f32) * 2.0;
+    for (h_sel.floats()) |*v| v.* = rand.floatNorm(f32) * 0.3;
+    for (std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(pred_cb.floats()))) |*v| v.* = bf16(rand.floatNorm(f32) * 0.2);
+    for (std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(succ_cb.floats()))) |*v| v.* = bf16(rand.floatNorm(f32) * 0.2);
+
+    const ta = target_arena.structs(u32);
+    const da = draft_arena.structs(u32);
+    const po = prev_out.structs(u32);
+    const tok_x: u32 = 4;
+    const tok_xs: u32 = 2;
+    po[0] = 5;
+    po[1] = 11;
+    po[2] = 12;
+    po[3] = 13;
+    ta[tok_x + 0 * tok_xs] = 11;
+    ta[tok_x + 1 * tok_xs] = 12;
+    ta[tok_x + 2 * tok_xs] = exp_bonus;
+
+    const draft_tok_off: u32 = 3;
+    @memset(da, 0xDEAD_BEEF);
+    @memset(pipe_state.structs(u32), 0xDEAD_BEEF);
+    @memset(p_ref.floats(), 0);
+    @memset(p_dyn.floats(), 0);
+
+    // Phase 1 (simulating target verify command buffer flushed async)
+    var p_t1: gpu.Params = .{ .rows = P, .row0 = 0, .x = 0, .xs = vocab, .m = vocab, .heads = shards, .n = top_k, .kind = 1, .eps = 30.0 };
+    var p_t2: gpu.Params = .{ .rows = P, .heads = shards, .n = top_k, .kind = 1, .eps = 30.0 };
+    try gpu.dispatch(ctx, "df_top16_part", &.{ logits, part_v, part_i }, &p_t1, P * shards * 256, 256);
+    try gpu.dispatch(ctx, "df_top16_merge", &.{ part_v, part_i, top_v, top_i }, &p_t2, P * 256, 256);
+    try gpu.flushAsync(ctx);
+    const split_count = gpu.pending(ctx);
+    try testing.expectEqual(@as(usize, 1), split_count);
+
+    // Phase 2 (queued without waiting): accept + prepare + _dyn chain, then ONE finishWaitSplit
+    var mctx = ctx;
+    mctx.nano_dispatch_flags = gpu.d2_concurrent;
+    var p_ap: gpu.Params = .{
+        .rows = 6,
+        .n = B,
+        .m = vocab,
+        .pos = old_pos,
+        .x = tok_x,
+        .xs = tok_xs,
+        .y = draft_tok_off,
+        .pad_k = mask_id,
+    };
+    try gpu.dispatch(mctx, "df_accept_and_prepare", &.{ target_arena, prev_out, draft_arena, pipe_state }, &p_ap, 32, 32);
+    mctx.nano_dispatch_flags = null;
+
+    var p_rope_dyn: gpu.Params = .{ .w = 0, .dtype = 2, .rows = B, .row0 = 0, .pos = 0xDEAD_BEEF, .x = 0, .xs = q_dim, .heads = Hq, .dim = D, .rot = D, .z = 0, .eps = 1e-6 };
+    try gpu.dispatch(ctx, "df_rmsnorm_rope_dyn", &.{ rope_w, ab_dyn, rope_tables, pipe_state }, &p_rope_dyn, ((@as(usize, B) * Hq + 3) / 4) * 128, 128);
+
+    const stripes: u32 = 16;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    var p_att_dyn: gpu.Params = .{
+        .rows = B,
+        .pos = 0xDEAD_BEEF,
+        .heads = Hq,
+        .kv_heads = Hkv,
+        .dim = D,
+        .window = window,
+        .capacity = cap,
+        .taps = stripes,
+        .scale = scale,
+        .x = 0,
+        .xs = q_dim,
+        .y = k_off,
+        .ys = kv_dim,
+        .z = v_off,
+        .zs = kv_dim,
+        .every = o_off,
+        .pad_k = q_dim,
+    };
+    try gpu.dispatch(ctx, "df_attention_gqa4_dyn", &.{ ab_dyn, k_ring, v_ring, pipe_state }, &p_att_dyn, @as(usize, B) * Hkv * 256, 256);
+    try gpu.dispatch(ctx, "df_attention_gqa4_mma_keys_dyn", &.{ ab_dyn, k_ring, v_ring, p_dyn, pipe_state }, &p_att_dyn, @as(usize, Hkv) * stripes * 128, 128);
+
+    var p_sel_dyn: gpu.Params = .{ .rows = P, .n = rank, .m = top_k, .pos = 0xDEAD_BEEF, .x = 0, .xs = rank, .dtype = 2, .kind = 1, .eps = 30.0 };
+    try gpu.dispatch(ctx, "df_select_path_dyn", &.{ h_sel, pred_cb, succ_cb, top_v, top_i, next_out_dyn, pipe_state }, &p_sel_dyn, 512, 512);
+
+    var v_gpu: f64 = 0;
+    var d_gpu: f64 = 0;
+    try gpu.finishWaitSplit(ctx, false, split_count, &v_gpu, &d_gpu);
+    try testing.expectEqual(@as(usize, 0), gpu.pending(ctx));
+    try testing.expect(v_gpu > 0.0 and d_gpu > 0.0);
+
+    const ps = pipe_state.structs(u32);
+    try testing.expectEqual(exp_pos, ps[0]);
+    try testing.expectEqual(exp_bonus, ps[1]);
+    try testing.expectEqual(exp_acc, ps[2]);
+    try testing.expectEqual(exp_kept, ps[3]);
+    try testing.expectEqual(exp_bonus, da[draft_tok_off]);
+    for (1..B) |i| try testing.expectEqual(mask_id, da[draft_tok_off + i]);
+
+    // Sync reference run at exact (exp_pos, exp_bonus)
+    var p_rope_ref = p_rope_dyn;
+    p_rope_ref.pos = exp_pos;
+    try gpu.dispatch(ctx, "df_rmsnorm_rope", &.{ rope_w, ab_ref, rope_tables }, &p_rope_ref, ((@as(usize, B) * Hq + 3) / 4) * 128, 128);
+
+    var p_att_ref = p_att_dyn;
+    p_att_ref.pos = exp_pos;
+    try gpu.dispatch(ctx, "df_attention_gqa4", &.{ ab_ref, k_ring, v_ring }, &p_att_ref, @as(usize, B) * Hkv * 256, 256);
+    try gpu.dispatch(ctx, "df_attention_gqa4_mma_keys", &.{ ab_ref, k_ring, v_ring, p_ref }, &p_att_ref, @as(usize, Hkv) * stripes * 128, 128);
+
+    var p_sel_ref = p_sel_dyn;
+    p_sel_ref.pos = exp_bonus;
+    try gpu.dispatch(ctx, "df_select_path", &.{ h_sel, pred_cb, succ_cb, top_v, top_i, next_out_ref }, &p_sel_ref, 512, 512);
+    try ctx.finish();
+
+    const abru = ab_ref.structs(u32);
+    const abdu = ab_dyn.structs(u32);
+    for (0..@as(usize, B) * q_dim) |i| try testing.expectEqual(abru[i], abdu[i]);
+    for (0..@as(usize, B) * q_dim) |i| try testing.expectEqual(abru[o_off + i], abdu[o_off + i]);
+
+    const pr = p_ref.structs(u32);
+    const pd = p_dyn.structs(u32);
+    for (0..@as(usize, B) * Hq * stripes * 132) |i| try testing.expectEqual(pr[i], pd[i]);
+
+    const nor = next_out_ref.structs(u32);
+    const nod = next_out_dyn.structs(u32);
+    for (0..2 * B) |i| try testing.expectEqual(nor[i], nod[i]);
+}

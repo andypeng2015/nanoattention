@@ -39,12 +39,13 @@ static void print_stats(const char *label, const NanoStats *s) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <checkpoint_dir> [prompt] [max_tokens]\n", argv[0]);
+        fprintf(stderr, "usage: %s <checkpoint_dir> [prompt] [max_tokens] [draft_dir]\n", argv[0]);
         return 2;
     }
     const char *ckpt = argv[1];
     const char *prompt = argc >= 3 ? argv[2] : "Write a one-line Python function to add two numbers.";
     uint32_t max_tokens = argc >= 4 ? (uint32_t)strtoul(argv[3], NULL, 10) : 48u;
+    const char *draft = argc >= 5 ? argv[4] : NULL;
 
     NanoConfig cfg = {
         .context = 2048,
@@ -57,11 +58,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "nano_open failed: %s\n", nano_last_error());
         return 1;
     }
+    if (draft && nano_attach_draft(sess, draft) != 0) {
+        fprintf(stderr, "nano_attach_draft failed: %s\n", nano_last_error());
+        nano_close(sess);
+        return 1;
+    }
 
-    printf("nano=%s model=%s device=%s\n",
+    printf("nano=%s model=%s device=%s draft=%d\n",
         nano_version(),
         nano_model_type(sess),
-        nano_device_name(sess));
+        nano_device_name(sess),
+        nano_has_draft(sess));
 
     StreamCtx text_ctx = { .count = 0, .print_text = 1 };
     NanoStats stats = {0};

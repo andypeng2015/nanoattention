@@ -946,14 +946,45 @@ kernel void df_kv_ring_store_vec4(
 #endif
 // Fused per-head RMSNorm + RoPE in-place for head_dim == 128, rot == 128 (zero TG barriers).
 // 1 SIMDgroup (32 lanes) per (row, head), 4 SIMDgroups per threadgroup (128 threads).
-kernel void df_rmsnorm_rope(
-    device const uchar *w [[buffer(0)]],
-    device float *arena [[buffer(1)]],
-    device const float *tables [[buffer(2)]],
+// Single-thread GPU verification & next-block token preparation for single-sync pipelining.
+// Reads target argmax (`target_arena`), compares against `prev_out_tokens[1..verify_size-1]`, writes
+// `pipe_state[0..3] = { next_ctx_pos, safe_bonus, acc, kept }`, and stages `[safe_bonus, mask, ...]`.
+kernel void df_accept_and_prepare(
+    device const uint *target_arena [[buffer(0)]],
+    device const uint *prev_out_tokens [[buffer(1)]],
+    device uint *draft_arena [[buffer(2)]],
+    device uint *pipe_state [[buffer(3)]],
     constant MK &p [[buffer(8)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    uint tid [[thread_position_in_grid]]) {
+    if (tid != 0u) return;
+    uint acc = 0u;
+    while (acc + 1u < p.rows) {
+        const uint expected = target_arena[ulong(p.x) + ulong(acc) * p.xs];
+        if (prev_out_tokens[1u + acc] != expected) break;
+        ++acc;
+    }
+    const uint kept = acc + 1u;
+    const uint bonus = target_arena[ulong(p.x) + ulong(acc) * p.xs];
+    const uint safe_bonus = (bonus < p.m) ? bonus : 0u;
+    pipe_state[0] = p.pos + kept;
+    pipe_state[1] = safe_bonus;
+    pipe_state[2] = acc;
+    pipe_state[3] = kept;
+    draft_arena[p.y] = safe_bonus;
+    for (uint i = 1u; i < p.n; ++i) {
+        draft_arena[p.y + i] = p.pad_k;
+    }
+}
+
+inline void df_rmsnorm_rope_impl(
+    device const uchar *w,
+    device float *arena,
+    device const float *tables,
+    constant MK &p,
+    uint ctx_pos_in,
+    uint tgid,
+    uint simd,
+    uint lane) {
     const uint head_idx = tgid * 4u + simd;
     if (head_idx >= p.rows * p.heads) return;
     const uint r = head_idx / p.heads;
@@ -973,7 +1004,7 @@ kernel void df_rmsnorm_rope(
     const bool lo = lane < 16u;
     const float4 a = lo ? nv : peer;
     const float4 b = lo ? peer : nv;
-    const float4 th = float(p.pos + row) * reinterpret_cast<device const float4 *>(tables + p.z)[lane & 15u];
+    const float4 th = float(ctx_pos_in + row) * reinterpret_cast<device const float4 *>(tables + p.z)[lane & 15u];
     const float4 c = (p.flags & MK_FAST_TRIG)
         ? float4(metal::fast::cos(th.x), metal::fast::cos(th.y), metal::fast::cos(th.z), metal::fast::cos(th.w))
         : float4(metal::precise::cos(th.x), metal::precise::cos(th.y), metal::precise::cos(th.z), metal::precise::cos(th.w));
@@ -981,6 +1012,29 @@ kernel void df_rmsnorm_rope(
         ? float4(metal::fast::sin(th.x), metal::fast::sin(th.y), metal::fast::sin(th.z), metal::fast::sin(th.w))
         : float4(metal::precise::sin(th.x), metal::precise::sin(th.y), metal::precise::sin(th.z), metal::precise::sin(th.w));
     xp[lane] = lo ? (a * c - b * s) : (a * s + b * c);
+}
+
+kernel void df_rmsnorm_rope(
+    device const uchar *w [[buffer(0)]],
+    device float *arena [[buffer(1)]],
+    device const float *tables [[buffer(2)]],
+    constant MK &p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    df_rmsnorm_rope_impl(w, arena, tables, p, p.pos, tgid, simd, lane);
+}
+
+kernel void df_rmsnorm_rope_dyn(
+    device const uchar *w [[buffer(0)]],
+    device float *arena [[buffer(1)]],
+    device const float *tables [[buffer(2)]],
+    device const uint *pipe_state [[buffer(3)]],
+    constant MK &p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    df_rmsnorm_rope_impl(w, arena, tables, p, pipe_state[0], tgid, simd, lane);
 }
 
 // Fused per-head RMSNorm + RoPE + BF16 ring store for K in commitContext (head_dim == 128, rot == 128).
@@ -1030,21 +1084,23 @@ kernel void df_rmsnorm_rope_ring_store(
 
 // GQA-4 shared bidirectional sliding-window attention (p.heads == 4 * p.kv_heads, p.dim == 128).
 // 1 TG of 256 threads (8 SIMDs) per (row, kv_head) loads K/V once for all 4 query heads.
-kernel void df_attention_gqa4(
-    device float *arena [[buffer(0)]],
-    device const ushort *k_ring [[buffer(1)]],
-    device const ushort *v_ring [[buffer(2)]],
-    constant MK &p [[buffer(8)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float maxes[4][8], sums[4][8];
-    threadgroup float4 outs[4][8][32];
+inline void df_attention_gqa4_impl(
+    device float *arena,
+    device const ushort *k_ring,
+    device const ushort *v_ring,
+    constant MK &p,
+    uint ctx_pos_in,
+    uint tgid,
+    uint simd,
+    uint lane,
+    threadgroup float *maxes,
+    threadgroup float *sums,
+    threadgroup float4 *outs) {
     const uint r = tgid / p.kv_heads;
     const uint kvh = tgid % p.kv_heads;
     if (r >= p.rows) return;
 
-    const uint ctx_pos = p.pos;
+    const uint ctx_pos = ctx_pos_in;
     const uint q_pos = ctx_pos + r;
     const uint kv_width = p.kv_heads * 128u;
     uint ctx_start = (p.window != 0u && q_pos + 1u > p.window) ? (q_pos + 1u - p.window) : 0u;
@@ -1099,10 +1155,10 @@ kernel void df_attention_gqa4(
     #pragma unroll
     for (uint g = 0u; g < 4u; ++g) {
         if (lane == 0u) {
-            maxes[g][simd] = m_s[g];
-            sums[g][simd] = l_s[g];
+            maxes[g * 8u + simd] = m_s[g];
+            sums[g * 8u + simd] = l_s[g];
         }
-        outs[g][simd][lane] = ov[g];
+        outs[(g * 8u + simd) * 32u + lane] = ov[g];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1110,15 +1166,16 @@ kernel void df_attention_gqa4(
         const uint g = simd;
         float m_all = -INFINITY;
         #pragma unroll
-        for (uint s = 0u; s < 8u; ++s) m_all = max(m_all, maxes[g][s]);
+        for (uint s = 0u; s < 8u; ++s) m_all = max(m_all, maxes[g * 8u + s]);
         float denom = 0.0f;
         float4 acc = float4(0.0f);
         #pragma unroll
         for (uint s = 0u; s < 8u; ++s) {
-            if (sums[g][s] == 0.0f) continue;
-            const float scale_o = metal::fast::exp2((maxes[g][s] - m_all) * LOG2E_F);
-            denom += sums[g][s] * scale_o;
-            acc += scale_o * outs[g][s][lane];
+            const uint gs = g * 8u + s;
+            if (sums[gs] == 0.0f) continue;
+            const float scale_o = metal::fast::exp2((maxes[gs] - m_all) * LOG2E_F);
+            denom += sums[gs] * scale_o;
+            acc += scale_o * outs[gs * 32u + lane];
         }
         const float inv_d = denom > 0.0f ? (1.0f / denom) : 0.0f;
         device float4 *op = reinterpret_cast<device float4 *>(
@@ -1127,27 +1184,54 @@ kernel void df_attention_gqa4(
     }
 }
 
-// BF16 MMA striped GQA-4 bidirectional sliding-window attention for DFlash 2 (D == 128, Hq == 4*Hkv, rows <= 8).
-// Grid: Hkv * p.taps threadgroups of 128 threads (4 SIMDs/TG, 1 SIMD per Q head g=0..3).
-// att_partials layout: [rows=8, Hq, stripes=p.taps, 132] floats (out[128], m, l, pad[2]).
-kernel void df_attention_gqa4_mma_keys(
-    device const float *arena [[buffer(0)]],
+kernel void df_attention_gqa4(
+    device float *arena [[buffer(0)]],
     device const ushort *k_ring [[buffer(1)]],
     device const ushort *v_ring [[buffer(2)]],
-    device float *att_partials [[buffer(3)]],
     constant MK &p [[buffer(8)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    alignas(16) threadgroup bfloat kv_tg[16][128];
+    threadgroup float maxes[4u * 8u], sums[4u * 8u];
+    threadgroup float4 outs[4u * 8u * 32u];
+    df_attention_gqa4_impl(arena, k_ring, v_ring, p, p.pos, tgid, simd, lane, maxes, sums, outs);
+}
 
+kernel void df_attention_gqa4_dyn(
+    device float *arena [[buffer(0)]],
+    device const ushort *k_ring [[buffer(1)]],
+    device const ushort *v_ring [[buffer(2)]],
+    device const uint *pipe_state [[buffer(3)]],
+    constant MK &p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float maxes[4u * 8u], sums[4u * 8u];
+    threadgroup float4 outs[4u * 8u * 32u];
+    df_attention_gqa4_impl(arena, k_ring, v_ring, p, pipe_state[0], tgid, simd, lane, maxes, sums, outs);
+}
+
+// BF16 MMA striped GQA-4 bidirectional sliding-window attention for DFlash 2 (D == 128, Hq == 4*Hkv, rows <= 8).
+// Grid: Hkv * p.taps threadgroups of 128 threads (4 SIMDs/TG, 1 SIMD per Q head g=0..3).
+// att_partials layout: [rows=8, Hq, stripes=p.taps, 132] floats (out[128], m, l, pad[2]).
+inline void df_attention_gqa4_mma_keys_impl(
+    device const float *arena,
+    device const ushort *k_ring,
+    device const ushort *v_ring,
+    device float *att_partials,
+    constant MK &p,
+    uint ctx_pos_in,
+    uint tgid,
+    uint simd,
+    uint lane,
+    threadgroup bfloat *kv_tg) {
     const uint stripes = p.taps;
     const uint kvh = tgid / stripes;
     const uint stripe = tgid % stripes;
     if (kvh >= p.kv_heads || stripe >= stripes) return;
 
     const uint rows = min(p.rows, 8u);
-    const uint ctx_pos = p.pos;
+    const uint ctx_pos = ctx_pos_in;
     const uint min_ctx_start_raw = (p.window != 0u && ctx_pos + 1u > p.window) ? (ctx_pos + 1u - p.window) : 0u;
     const uint min_ctx_start = min(ctx_pos, min_ctx_start_raw);
     const uint span = (ctx_pos - min_ctx_start) + rows;
@@ -1200,7 +1284,7 @@ kernel void df_attention_gqa4_mma_keys(
                     const uint nr = k_pos - ctx_pos;
                     kv4 = bfloat4(reinterpret_cast<const device float4 *>(arena + ulong(p.y) + ulong(p.row0 + nr) * p.ys + ulong(kvh) * 128u)[lane]);
                 }
-                reinterpret_cast<threadgroup bfloat4 *>(&kv_tg[rk][0])[lane] = kv4;
+                reinterpret_cast<threadgroup bfloat4 *>(kv_tg + rk * 128u)[lane] = kv4;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -1221,7 +1305,7 @@ kernel void df_attention_gqa4_mma_keys(
             DF_MMA_QK_LOAD(kb, stride, 8) DF_MMA_QK_LOAD(kb, stride, 9) DF_MMA_QK_LOAD(kb, stride, 10) DF_MMA_QK_LOAD(kb, stride, 11)
             DF_MMA_QK_LOAD(kb, stride, 12) DF_MMA_QK_LOAD(kb, stride, 13) DF_MMA_QK_LOAD(kb, stride, 14) DF_MMA_QK_LOAD(kb, stride, 15)
         } else {
-            const threadgroup bfloat *kb = &kv_tg[0][0];
+            const threadgroup bfloat *kb = kv_tg;
             DF_MMA_QK_LOAD(kb, 128ul, 0) DF_MMA_QK_LOAD(kb, 128ul, 1) DF_MMA_QK_LOAD(kb, 128ul, 2) DF_MMA_QK_LOAD(kb, 128ul, 3)
             DF_MMA_QK_LOAD(kb, 128ul, 4) DF_MMA_QK_LOAD(kb, 128ul, 5) DF_MMA_QK_LOAD(kb, 128ul, 6) DF_MMA_QK_LOAD(kb, 128ul, 7)
             DF_MMA_QK_LOAD(kb, 128ul, 8) DF_MMA_QK_LOAD(kb, 128ul, 9) DF_MMA_QK_LOAD(kb, 128ul, 10) DF_MMA_QK_LOAD(kb, 128ul, 11)
@@ -1291,7 +1375,7 @@ kernel void df_attention_gqa4_mma_keys(
                     const uint nr = k_pos - ctx_pos;
                     vv4 = bfloat4(reinterpret_cast<const device float4 *>(arena + ulong(p.z) + ulong(p.row0 + nr) * p.zs + ulong(kvh) * 128u)[lane]);
                 }
-                reinterpret_cast<threadgroup bfloat4 *>(&kv_tg[rk][0])[lane] = vv4;
+                reinterpret_cast<threadgroup bfloat4 *>(kv_tg + rk * 128u)[lane] = vv4;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -1312,7 +1396,7 @@ kernel void df_attention_gqa4_mma_keys(
             DF_MMA_PV_LOAD(vb, stride, 8) DF_MMA_PV_LOAD(vb, stride, 9) DF_MMA_PV_LOAD(vb, stride, 10) DF_MMA_PV_LOAD(vb, stride, 11)
             DF_MMA_PV_LOAD(vb, stride, 12) DF_MMA_PV_LOAD(vb, stride, 13) DF_MMA_PV_LOAD(vb, stride, 14) DF_MMA_PV_LOAD(vb, stride, 15)
         } else {
-            const threadgroup bfloat *vb = &kv_tg[0][0];
+            const threadgroup bfloat *vb = kv_tg;
             DF_MMA_PV_LOAD(vb, 128ul, 0) DF_MMA_PV_LOAD(vb, 128ul, 1) DF_MMA_PV_LOAD(vb, 128ul, 2) DF_MMA_PV_LOAD(vb, 128ul, 3)
             DF_MMA_PV_LOAD(vb, 128ul, 4) DF_MMA_PV_LOAD(vb, 128ul, 5) DF_MMA_PV_LOAD(vb, 128ul, 6) DF_MMA_PV_LOAD(vb, 128ul, 7)
             DF_MMA_PV_LOAD(vb, 128ul, 8) DF_MMA_PV_LOAD(vb, 128ul, 9) DF_MMA_PV_LOAD(vb, 128ul, 10) DF_MMA_PV_LOAD(vb, 128ul, 11)
@@ -1337,6 +1421,33 @@ kernel void df_attention_gqa4_mma_keys(
             dst[129] = row_sum;
         }
     }
+}
+
+kernel void df_attention_gqa4_mma_keys(
+    device const float *arena [[buffer(0)]],
+    device const ushort *k_ring [[buffer(1)]],
+    device const ushort *v_ring [[buffer(2)]],
+    device float *att_partials [[buffer(3)]],
+    constant MK &p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup bfloat kv_tg[16u * 128u];
+    df_attention_gqa4_mma_keys_impl(arena, k_ring, v_ring, att_partials, p, p.pos, tgid, simd, lane, kv_tg);
+}
+
+kernel void df_attention_gqa4_mma_keys_dyn(
+    device const float *arena [[buffer(0)]],
+    device const ushort *k_ring [[buffer(1)]],
+    device const ushort *v_ring [[buffer(2)]],
+    device float *att_partials [[buffer(3)]],
+    device const uint *pipe_state [[buffer(4)]],
+    constant MK &p [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup bfloat kv_tg[16u * 128u];
+    df_attention_gqa4_mma_keys_impl(arena, k_ring, v_ring, att_partials, p, pipe_state[0], tgid, simd, lane, kv_tg);
 }
 
 // Coalesced 1-SIMD-per-(row, head) reduction over <=16 stripes (0 TG barriers, 16-byte aligned stride 132).
@@ -1730,31 +1841,31 @@ kernel void df_top16_merge(
 // p.m = top_k (e.g. 16), p.pos = anchor_token, p.eps = softcap (30.0 for after_correction, 0 = none).
 // p.w = pred_codebook byte offset, p.s = succ_codebook byte offset, p.dtype = codebook dtype (2 = bf16).
 // When p.kind != 0, writes post-selector top-1 confidence as float bit-pattern to out_tokens[p.rows + 1 + pos].
-kernel void df_select_path(
-    device const float *h_sel [[buffer(0)]],
-    device const uchar *pred_cb [[buffer(1)]],
-    device const uchar *succ_cb [[buffer(2)]],
-    device const float *top_vals [[buffer(3)]],
-    device const uint *top_ids [[buffer(4)]],
-    device uint *out_tokens [[buffer(5)]],
-    constant MK &p [[buffer(8)]],
-    uint simd [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float tg_scores[32];
-    threadgroup uint tg_cands[32];
-    threadgroup uint tg_prev;
-
+inline void df_select_path_impl(
+    device const float *h_sel,
+    device const uchar *pred_cb,
+    device const uchar *succ_cb,
+    device const float *top_vals,
+    device const uint *top_ids,
+    device uint *out_tokens,
+    constant MK &p,
+    uint anchor_in,
+    uint simd,
+    uint lane,
+    uint tid,
+    threadgroup float *tg_scores,
+    threadgroup uint *tg_cands,
+    threadgroup uint *tg_prev) {
     uint top_k = p.m;
     uint rank = p.n;
     if (tid == 0u) {
-        tg_prev = p.pos;
-        out_tokens[0] = p.pos;
+        *tg_prev = anchor_in;
+        out_tokens[0] = anchor_in;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint pos = 0u; pos < p.rows; ++pos) {
-        uint prev = tg_prev;
+        uint prev = *tg_prev;
         if (simd < top_k) {
             uint cand = top_ids[ulong(pos) * top_k + simd];
             float dot_acc = 0.0f;
@@ -1795,11 +1906,46 @@ kernel void df_select_path(
                 float conf = (z > 0.0f) ? clamp(metal::precise::exp(best_s - m) / z, 0.0f, 1.0f) : 0.0f;
                 out_tokens[p.rows + 1u + pos] = as_type<uint>(conf);
             }
-            tg_prev = best_c;
+            *tg_prev = best_c;
             out_tokens[1u + pos] = best_c;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+kernel void df_select_path(
+    device const float *h_sel [[buffer(0)]],
+    device const uchar *pred_cb [[buffer(1)]],
+    device const uchar *succ_cb [[buffer(2)]],
+    device const float *top_vals [[buffer(3)]],
+    device const uint *top_ids [[buffer(4)]],
+    device uint *out_tokens [[buffer(5)]],
+    constant MK &p [[buffer(8)]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_scores[32];
+    threadgroup uint tg_cands[32];
+    threadgroup uint tg_prev;
+    df_select_path_impl(h_sel, pred_cb, succ_cb, top_vals, top_ids, out_tokens, p, p.pos, simd, lane, tid, tg_scores, tg_cands, &tg_prev);
+}
+
+kernel void df_select_path_dyn(
+    device const float *h_sel [[buffer(0)]],
+    device const uchar *pred_cb [[buffer(1)]],
+    device const uchar *succ_cb [[buffer(2)]],
+    device const float *top_vals [[buffer(3)]],
+    device const uint *top_ids [[buffer(4)]],
+    device uint *out_tokens [[buffer(5)]],
+    device const uint *pipe_state [[buffer(6)]],
+    constant MK &p [[buffer(8)]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tg_scores[32];
+    threadgroup uint tg_cands[32];
+    threadgroup uint tg_prev;
+    df_select_path_impl(h_sel, pred_cb, succ_cb, top_vals, top_ids, out_tokens, p, pipe_state[1], simd, lane, tid, tg_scores, tg_cands, &tg_prev);
 }
 
 // ---- Draft-only on-load Q4_0 / Q8_0 quantization & K=128 hardware half->float MMA kernels ----

@@ -288,6 +288,30 @@ theorem dcut_verify_progress (draft target : List Nat) (eos : Option Nat) (budge
                 · simp
   exact Nat.le_trans (hlen (draft.take (r - 1)) target budget) (List.length_take_le _ _)
 
+/-- Speculative commit of `verify ≤ blockSize` rows at `ctxPos` into a ring of capacity
+`window + blockSize` never collides with any live attention slot read by the next
+proposal at `ctxPos + kept` (`1 ≤ kept ≤ verify`). -/
+theorem speculative_commit_ring_disjoint
+    (ctxPos window blockSize kept verify r livePos : Nat)
+    (hw : 0 < window)
+    (hkept : 1 ≤ kept) (_hkv : kept ≤ verify) (hvb : verify ≤ blockSize)
+    (hr_lo : kept ≤ r) (hr_hi : r < verify)
+    (hlive_lo : ctxPos + kept + 1 ≤ livePos + window)
+    (hlive_hi : livePos < ctxPos + kept) :
+    ringSlot ctxPos (window + blockSize) r ≠ livePos % (window + blockSize) := by
+  have hcap : 0 < window + blockSize := by omega
+  have hdiff : (ctxPos + r) - livePos < window + blockSize := by omega
+  have hpos : 0 < (ctxPos + r) - livePos := by omega
+  unfold ringSlot
+  intro he
+  have hre : ctxPos + r = livePos + ((ctxPos + r) - livePos) := by omega
+  rw [hre] at he
+  have hinj := ring_slots_injective livePos (window + blockSize) (window + blockSize)
+    ((ctxPos + r) - livePos) 0 hcap (Nat.le_refl _) hdiff hcap (by
+      unfold ringSlot
+      simpa using he)
+  omega
+
 end Speculative
 
 #print axioms Speculative.accepted_prefix_eq
@@ -307,3 +331,4 @@ end Speculative
 #print axioms Speculative.dcut_utility_monotone_concave
 #print axioms Speculative.dcut_truncation_exact_parity
 #print axioms Speculative.dcut_verify_progress
+#print axioms Speculative.speculative_commit_ring_disjoint

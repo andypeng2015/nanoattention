@@ -52,6 +52,11 @@ const char *nano_device_name(const NanoSession *session);
 const char *nano_model_type(const NanoSession *session);
 int nano_has_vision(const NanoSession *session);
 
+/* Attach a DFlash 2 speculative draft checkpoint directory (greedy decode, single-sync pipelined).
+ * Passing NULL detaches any active draft model. Returns 0 on success, -1 on error. */
+int nano_attach_draft(NanoSession *session, const char *draft_dir);
+int nano_has_draft(const NanoSession *session);
+
 int nano_reset(NanoSession *session);
 
 int nano_generate_tokens(

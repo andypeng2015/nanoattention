@@ -716,6 +716,32 @@ int fm_d2_finish(void *opaque, int spin, double *times) {
     [c->batch_pool drain]; c->batch_pool = nil;
     return ok;
 }
+int fm_d2_finish_split(void *opaque, int spin, size_t split_count, double *first_gpu_s, double *second_gpu_s) {
+    FMContext *c = opaque;
+    if (first_gpu_s) *first_gpu_s = 0.0;
+    if (second_gpu_s) *second_gpu_s = 0.0;
+    if (c->profile || c->replay) return fm_finish(opaque);
+    if (c->command && !fm_d2_commit(opaque)) return 0;
+    if (!fm_d2_pending.count || fm_d2_pending.owner != opaque) return 1;
+    id<MTLCommandBuffer> last = fm_d2_pending.commands[fm_d2_pending.count - 1];
+    if (spin) { while (last.status < MTLCommandBufferStatusCompleted) {} }
+    [last waitUntilCompleted];
+    int ok = 1;
+    for (size_t i = 0; i < fm_d2_pending.count; ++i) {
+        id<MTLCommandBuffer> b = fm_d2_pending.commands[i];
+        [b waitUntilCompleted];
+        double begin = b.GPUStartTime, end = b.GPUEndTime;
+        double dur = (b.status == MTLCommandBufferStatusCompleted && end >= begin) ? (end - begin) : 0.0;
+        if (i < split_count) {
+            if (first_gpu_s) *first_gpu_s += dur;
+        } else {
+            if (second_gpu_s) *second_gpu_s += dur;
+        }
+        ok = fm_d2_retire(c, b, ok);
+    }
+    fm_d2_pop(fm_d2_pending.count);
+    return ok;
+}
 // d2-probe: shared-event gating. fm_d2_gate makes the open (or a new) command
 // buffer wait, before its dispatches, until the event reaches `value`;
 // fm_d2_signal sets it from the host.

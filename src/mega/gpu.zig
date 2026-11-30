@@ -226,6 +226,7 @@ extern fn fm_d2_flush_async(*anyopaque) c_int;
 extern fn fm_d2_drain(*anyopaque, usize) c_int;
 extern fn fm_d2_pending_count(*anyopaque) usize;
 extern fn fm_d2_finish(*anyopaque, c_int, ?*[4]f64) c_int;
+extern fn fm_d2_finish_split(*anyopaque, c_int, usize, ?*f64, ?*f64) c_int;
 extern fn fm_d2_gate(*anyopaque, u64) c_int;
 extern fn fm_d2_signal(*anyopaque, u64) c_int;
 extern fn fm_d2_wait_oldest(*anyopaque, c_int, ?*[4]f64) c_int;
@@ -266,6 +267,10 @@ pub fn pending(ctx: metal.Context) usize {
 /// times: commit, GPU start, GPU end, return (host seconds).
 pub fn finishWait(ctx: metal.Context, spin_wait: bool, times: ?*[4]f64) !void {
     try d2check(fm_d2_finish(ctx.handle, @intFromBool(spin_wait), times));
+}
+/// Commit any open command buffer, wait for all pending buffers, and accumulate GPU seconds before/from `split_count`.
+pub fn finishWaitSplit(ctx: metal.Context, spin_wait: bool, split_count: usize, first_gpu_s: ?*f64, second_gpu_s: ?*f64) !void {
+    try d2check(fm_d2_finish_split(ctx.handle, @intFromBool(spin_wait), split_count, first_gpu_s, second_gpu_s));
 }
 /// d2-probe: the open (or a new) command buffer waits for a shared event to reach `value`.
 pub fn gate(ctx: metal.Context, value: u64) !void {

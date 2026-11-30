@@ -170,6 +170,8 @@ pub const DecodeResult = struct {
     dispatches: u64,
     draft_seconds: f64,
     verify_seconds: f64,
+    draft_gpu_seconds: f64 = 0,
+    verify_gpu_seconds: f64 = 0,
 };
 
 pub const DCutState = struct {
@@ -335,6 +337,7 @@ pub const Draft = struct {
     top_vals: metal.Buffer,
     top_ids: metal.Buffer,
     out_tokens: metal.Buffer,
+    pipe_state: metal.Buffer,
     splitk_buf: metal.Buffer,
     att_partials: metal.Buffer,
     splitk_max_m: u32,
@@ -508,7 +511,7 @@ pub const Draft = struct {
 
         const capture_cap = @max(cfg.block_size, @min(cfg.sliding_window - 1, target.context));
         const commit_chunk = @min(@as(u32, 512), capture_cap);
-        const ring_cap = cfg.sliding_window;
+        const ring_cap = cfg.sliding_window + cfg.block_size;
         const B = cfg.block_size;
         const P = B - 1;
         const shards: u32 = @max(@as(u32, 64), (valid_vocab + 24 * 256 - 1) / (24 * 256));
@@ -598,6 +601,8 @@ pub const Draft = struct {
         errdefer top_ids.deinit();
         const out_tokens = try target.ctx.alloc(2 * B);
         errdefer out_tokens.deinit();
+        const pipe_state = try target.ctx.alloc(16);
+        errdefer pipe_state.deinit();
         const splitk_max_m: u32 = @max(H, q_dim);
         const splitk_buf = try target.ctx.alloc(8 * @as(usize, B) * splitk_max_m);
         errdefer splitk_buf.deinit();
@@ -755,6 +760,7 @@ pub const Draft = struct {
             .top_vals = top_vals,
             .top_ids = top_ids,
             .out_tokens = out_tokens,
+            .pipe_state = pipe_state,
             .splitk_buf = splitk_buf,
             .att_partials = att_partials,
             .splitk_max_m = splitk_max_m,
@@ -794,6 +800,7 @@ pub const Draft = struct {
         if (self.q_buf) |qb| qb.deinit();
         self.att_partials.deinit();
         self.splitk_buf.deinit();
+        self.pipe_state.deinit();
         self.out_tokens.deinit();
         self.top_ids.deinit();
         self.top_vals.deinit();
@@ -1137,10 +1144,51 @@ pub const Draft = struct {
         if (finish_after) try gpu.finishWait(mctx, self.d2_spin, null);
     }
 
+    pub fn canPipeline(self: *const Draft) bool {
+        const Hq = self.cfg.num_attention_heads;
+        const Hkv = self.cfg.num_key_value_heads;
+        const D = self.cfg.head_dim;
+        const q_dim = Hq * D;
+        const kv_dim = Hkv * D;
+        if (D != inkling_plan.dflash_head_dim or Hq != inkling_plan.dflash_gqa4_ratio * Hkv) return false;
+        if (q_dim % 4 != 0 or kv_dim % 4 != 0) return false;
+        if (self.off_q % 4 != 0 or self.off_k % 4 != 0 or self.off_v % 4 != 0 or self.off_att % 4 != 0) return false;
+        for (self.layers) |lw| {
+            if (!fastWeightAligned(lw.q_norm) or !fastWeightAligned(lw.k_norm)) return false;
+        }
+        return true;
+    }
+
+    pub fn readDraftOutput(self: *const Draft, verify_size: u32, out_block: []u32, out_confs: ?[]f32) !void {
+        if (verify_size < 2 or out_block.len < verify_size) return error.InvalidDraftBlock;
+        const P = verify_size - 1;
+        const out_u32 = self.out_tokens.structs(u32);
+        for (0..verify_size) |i| {
+            const tok = out_u32[i];
+            if (tok >= self.valid_vocab) return error.InvalidDraftToken;
+            out_block[i] = tok;
+        }
+        if (out_confs) |confs| {
+            if (confs.len < P) return error.InvalidDraftBlock;
+            for (0..P) |i| confs[i] = @bitCast(out_u32[verify_size + i]);
+        }
+    }
+
     /// Propose `verify_size - 1` draft tokens after `anchor`; writes `[anchor, d0, ...]` to `out_block[0..verify_size]`,
     /// and optionally writes post-selector top-1 confidence for each proposed token to `out_confs[0..verify_size-1]`.
     pub fn propose(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, out_block: []u32, out_confs: ?[]f32) !void {
         if (verify_size < 2 or verify_size > self.cfg.block_size or out_block.len < verify_size) return error.InvalidDraftBlock;
+        const tok_words = self.arena.structs(u32);
+        tok_words[self.off_tokens] = anchor;
+        for (1..verify_size) |i| tok_words[self.off_tokens + i] = self.cfg.mask_token_id;
+        try self.proposeCore(ctx, anchor, verify_size, fresh_cmd, false, self.ctx_pos, out_confs != null);
+        try gpu.finishWait(ctx, self.d2_spin, null);
+        try self.readDraftOutput(verify_size, out_block, out_confs);
+    }
+
+    pub fn proposeCore(self: *Draft, ctx: metal.Context, anchor: u32, verify_size: u32, fresh_cmd: bool, use_pipe_state: bool, min_ctx_pos: u32, want_confs: bool) !void {
+        if (verify_size < 2 or verify_size > self.cfg.block_size) return error.InvalidDraftBlock;
+        if (use_pipe_state and !self.canPipeline()) return error.UnsupportedPipelineConfig;
         var mctx = ctx;
         const B = verify_size;
         const P = B - 1;
@@ -1157,10 +1205,6 @@ pub const Draft = struct {
             (self.off_norm % 4 == 0) and (self.off_conv_x % 4 == 0) and (self.off_proj % 4 == 0) and (self.off_hidden % 4 == 0);
         const can_gqa4 = (Hq == inkling_plan.dflash_gqa4_ratio * Hkv) and (D == inkling_plan.dflash_head_dim) and (kv_dim % 4 == 0) and (q_dim % 4 == 0) and
             (self.off_q % 4 == 0) and (self.off_k % 4 == 0) and (self.off_v % 4 == 0) and (self.off_att % 4 == 0);
-
-        const tok_words = self.arena.structs(u32);
-        tok_words[self.off_tokens] = anchor;
-        for (1..B) |i| tok_words[self.off_tokens + i] = self.cfg.mask_token_id;
 
         if (fresh_cmd) mctx.nano_dispatch_flags = gpu.d2_concurrent;
         var emb_p: gpu.Params = .{
@@ -1264,7 +1308,11 @@ pub const Draft = struct {
                     .z = 0,
                     .eps = self.cfg.rms_norm_eps,
                 };
-                try gpu.dispatch(ctx, "df_rmsnorm_rope", &.{ lw.q_norm.buffer, self.arena, self.rope_tables }, &rnq, ((@as(usize, B) * Hq + 3) / 4) * 128, 128);
+                if (use_pipe_state) {
+                    try gpu.dispatch(ctx, "df_rmsnorm_rope_dyn", &.{ lw.q_norm.buffer, self.arena, self.rope_tables, self.pipe_state }, &rnq, ((@as(usize, B) * Hq + 3) / 4) * 128, 128);
+                } else {
+                    try gpu.dispatch(ctx, "df_rmsnorm_rope", &.{ lw.q_norm.buffer, self.arena, self.rope_tables }, &rnq, ((@as(usize, B) * Hq + 3) / 4) * 128, 128);
+                }
 
                 mctx.nano_dispatch_flags = gpu.d2_concurrent;
                 defer mctx.nano_dispatch_flags = null;
@@ -1282,7 +1330,11 @@ pub const Draft = struct {
                     .z = 0,
                     .eps = self.cfg.rms_norm_eps,
                 };
-                try gpu.dispatch(mctx, "df_rmsnorm_rope", &.{ lw.k_norm.buffer, self.arena, self.rope_tables }, &rnk, ((@as(usize, B) * Hkv + 3) / 4) * 128, 128);
+                if (use_pipe_state) {
+                    try gpu.dispatch(mctx, "df_rmsnorm_rope_dyn", &.{ lw.k_norm.buffer, self.arena, self.rope_tables, self.pipe_state }, &rnk, ((@as(usize, B) * Hkv + 3) / 4) * 128, 128);
+                } else {
+                    try gpu.dispatch(mctx, "df_rmsnorm_rope", &.{ lw.k_norm.buffer, self.arena, self.rope_tables }, &rnk, ((@as(usize, B) * Hkv + 3) / 4) * 128, 128);
+                }
             } else {
                 try dispatchNorm(mctx, self.arena, lw.q_norm, self.off_q, q_dim, self.off_q, q_dim, B, Hq, D, self.cfg.rms_norm_eps, false);
                 try dispatchNorm(mctx, self.arena, lw.k_norm, self.off_k, kv_dim, self.off_k, kv_dim, B, Hkv, D, self.cfg.rms_norm_eps, false);
@@ -1313,19 +1365,28 @@ pub const Draft = struct {
                 .every = self.off_att,
                 .pad_k = q_dim,
             };
-            const min_ctx_start: u32 = if (self.cfg.sliding_window != 0 and self.ctx_pos + 1 > self.cfg.sliding_window)
-                self.ctx_pos + 1 - self.cfg.sliding_window
+            const ctx_pos_eff = if (use_pipe_state) min_ctx_pos else self.ctx_pos;
+            const min_ctx_start: u32 = if (self.cfg.sliding_window != 0 and ctx_pos_eff + 1 > self.cfg.sliding_window)
+                ctx_pos_eff + 1 - self.cfg.sliding_window
             else
                 0;
-            const span = (self.ctx_pos - min_ctx_start) + B;
+            const span = (ctx_pos_eff - min_ctx_start) + B;
             if (can_gqa4 and B <= 8 and span >= 256) {
                 const num_tiles = (span + 15) / 16;
-                const stripes = @min(@as(u32, 16), @max(@as(u32, 1), num_tiles));
+                const stripes: u32 = if (use_pipe_state) 16 else @min(@as(u32, 16), @max(@as(u32, 1), num_tiles));
                 att_p.taps = stripes;
-                try gpu.dispatch(ctx, "df_attention_gqa4_mma_keys", &.{ self.arena, k_ring, v_ring, self.att_partials }, &att_p, @as(usize, Hkv) * stripes * 128, 128);
+                if (use_pipe_state) {
+                    try gpu.dispatch(ctx, "df_attention_gqa4_mma_keys_dyn", &.{ self.arena, k_ring, v_ring, self.att_partials, self.pipe_state }, &att_p, @as(usize, Hkv) * stripes * 128, 128);
+                } else {
+                    try gpu.dispatch(ctx, "df_attention_gqa4_mma_keys", &.{ self.arena, k_ring, v_ring, self.att_partials }, &att_p, @as(usize, Hkv) * stripes * 128, 128);
+                }
                 try gpu.dispatch(ctx, "df_attention_gqa4_mma_merge", &.{ self.arena, self.att_partials }, &att_p, @as(usize, B) * Hq * 32, 128);
             } else if (can_gqa4) {
-                try gpu.dispatch(ctx, "df_attention_gqa4", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hkv * 256, 256);
+                if (use_pipe_state) {
+                    try gpu.dispatch(ctx, "df_attention_gqa4_dyn", &.{ self.arena, k_ring, v_ring, self.pipe_state }, &att_p, @as(usize, B) * Hkv * 256, 256);
+                } else {
+                    try gpu.dispatch(ctx, "df_attention_gqa4", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hkv * 256, 256);
+                }
             } else {
                 try gpu.dispatch(ctx, "df_attention", &.{ self.arena, k_ring, v_ring }, &att_p, @as(usize, B) * Hq * 256, 256);
             }
@@ -1471,7 +1532,7 @@ pub const Draft = struct {
         try self.dispatchLinear(ctx, self.arena, self.off_norm, H, self.sel_hidden_proj, self.arena, self.off_hsel, self.cfg.selector_rank, P, self.cfg.selector_rank, H, false, false, true);
 
         const softcap: f32 = if (self.cfg.selector_softcap_mode == .after_correction) self.cfg.final_logit_softcapping else 0.0;
-        const need_conf: u32 = if (out_confs != null) 1 else 0;
+        const need_conf: u32 = if (want_confs) 1 else 0;
         var t1_p: gpu.Params = .{ .rows = P, .row0 = 0, .x = self.off_logits, .xs = self.valid_vocab, .m = self.valid_vocab, .heads = self.shards, .n = self.cfg.selector_top_k, .kind = need_conf, .eps = softcap };
         try gpu.dispatch(ctx, "df_top16_part", &.{ self.arena, self.top_part_vals, self.top_part_ids }, &t1_p, @as(usize, P) * self.shards * 256, 256);
 
@@ -1491,18 +1552,10 @@ pub const Draft = struct {
             .kind = need_conf,
             .eps = softcap,
         };
-        try gpu.dispatch(ctx, "df_select_path", &.{ self.arena, self.sel_pred_cb.buffer, self.sel_succ_cb.buffer, self.top_vals, self.top_ids, self.out_tokens }, &sp_p, 512, 512);
-
-        try gpu.finishWait(ctx, self.d2_spin, null);
-        const out_u32 = self.out_tokens.structs(u32);
-        for (0..B) |i| {
-            const tok = out_u32[i];
-            if (tok >= self.valid_vocab) return error.InvalidDraftToken;
-            out_block[i] = tok;
-        }
-        if (out_confs) |confs| {
-            if (confs.len < P) return error.InvalidDraftBlock;
-            for (0..P) |i| confs[i] = @bitCast(out_u32[B + i]);
+        if (use_pipe_state) {
+            try gpu.dispatch(ctx, "df_select_path_dyn", &.{ self.arena, self.sel_pred_cb.buffer, self.sel_succ_cb.buffer, self.top_vals, self.top_ids, self.out_tokens, self.pipe_state }, &sp_p, 512, 512);
+        } else {
+            try gpu.dispatch(ctx, "df_select_path", &.{ self.arena, self.sel_pred_cb.buffer, self.sel_succ_cb.buffer, self.top_vals, self.top_ids, self.out_tokens }, &sp_p, 512, 512);
         }
     }
 
@@ -1593,12 +1646,17 @@ pub const Draft = struct {
         var last_row: u32 = target.out_end -| 1;
         var next_token: u32 = first_token;
         var pending_commit: u32 = 0;
+        var prefetched = false;
+        var prefetched_size: u32 = 0;
+        var last_draft_ms: f64 = 0;
         var batches: usize = 0;
         var proposed: usize = 0;
         var accepted_total: usize = 0;
         var dispatches: u64 = 0;
         var draft_seconds: f64 = 0;
         var verify_seconds: f64 = 0;
+        var draft_gpu_seconds: f64 = 0;
+        var verify_gpu_seconds: f64 = 0;
         var eos = false;
         var interrupted = false;
         var context_full = false;
@@ -1608,7 +1666,9 @@ pub const Draft = struct {
                 if (sh.should_stop) |stop_fn| if (stop_fn(sh.ctx)) {
                     if (opts.commit_all and pending_commit > 0) {
                         const td_int = try io.now();
+                        const d0 = target.ctx.stats();
                         try self.commitContext(target.ctx, pending_commit, true);
+                        draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
                         pending_commit = 0;
                         draft_seconds += (try io.now()) - td_int;
                     }
@@ -1628,26 +1688,35 @@ pub const Draft = struct {
                     if (!eos) context_full = true;
                     if (opts.commit_all and pending_commit > 0) {
                         const td_ctx = try io.now();
+                        const d0 = target.ctx.stats();
                         try self.commitContext(target.ctx, pending_commit, true);
+                        draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
                         pending_commit = 0;
                         draft_seconds += (try io.now()) - td_ctx;
                     }
                 } else if (opts.commit_all) {
                     const tv0 = try io.now();
                     if (pending_commit > 0) {
+                        const d0 = target.ctx.stats();
                         try self.commitContext(target.ctx, pending_commit, true);
+                        draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
                         pending_commit = 0;
                     }
-                    var cap = self.makeCapture(0, 1, 0);
-                    target.capture = &cap;
-                    defer target.capture = null;
-                    try target.forward(&.{anchor}, 0);
+                    {
+                        var cap = self.makeCapture(0, 1, 0);
+                        target.capture = &cap;
+                        defer target.capture = null;
+                        try target.forward(&.{anchor}, 0);
+                    }
                     dispatches += target.last.dispatches;
+                    verify_gpu_seconds += target.last.gpu_seconds;
                     verify_seconds += (try io.now()) - tv0;
                     last_row = 0;
                     next_token = try target.next(0);
                     const td0 = try io.now();
+                    const d0 = target.ctx.stats();
                     try self.commitContext(target.ctx, 1, true);
+                    draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
                     draft_seconds += (try io.now()) - td0;
                 }
                 break;
@@ -1656,9 +1725,14 @@ pub const Draft = struct {
             const max_block = @min(verify_cap, @min(self.cfg.block_size, target.batch));
             const propose_size: u32 = @intCast(@min(max_block, @min(remaining, avail_ctx)));
             var verify_size: u32 = propose_size;
+            var draft_dt: f64 = 0;
 
-            const td0 = try io.now();
-            if (propose_size > 1) {
+            if (prefetched) {
+                if (propose_size > prefetched_size or block[0] != anchor) return error.InvalidDraftBlock;
+                prefetched = false;
+            } else if (propose_size > 1) {
+                const td0 = try io.now();
+                const d0 = target.ctx.stats();
                 const fresh_cmd = (pending_commit == 0);
                 if (pending_commit > 0) {
                     try self.commitContext(target.ctx, pending_commit, false);
@@ -1666,75 +1740,187 @@ pub const Draft = struct {
                 }
                 const conf_slice: ?[]f32 = if (self.dcut_enabled) conf_buf[0 .. propose_size - 1] else null;
                 try self.propose(target.ctx, anchor, propose_size, fresh_cmd, block[0..propose_size], conf_slice);
+                draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
+                draft_dt = (try io.now()) - td0;
+                draft_seconds += draft_dt;
+                last_draft_ms = draft_dt * 1000.0;
+            } else {
+                const td0 = try io.now();
+                const d0 = target.ctx.stats();
+                if (pending_commit > 0) {
+                    try self.commitContext(target.ctx, pending_commit, true);
+                    draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
+                    pending_commit = 0;
+                }
+                block[0] = anchor;
+                draft_dt = (try io.now()) - td0;
+                draft_seconds += draft_dt;
+            }
+
+            if (propose_size > 1) {
                 if (self.dcut_enabled) {
                     verify_size = self.dcut.selectVerifyLen(conf_buf[0 .. propose_size - 1], propose_size, self.dcut_r_min);
                 }
                 proposed += verify_size - 1;
-            } else {
-                if (pending_commit > 0) {
-                    try self.commitContext(target.ctx, pending_commit, true);
-                    pending_commit = 0;
-                }
-                block[0] = anchor;
             }
-            const draft_dt = (try io.now()) - td0;
-            draft_seconds += draft_dt;
             batches += 1;
 
-            const tv0 = try io.now();
             const pos_before = target.position;
-            var cap = self.makeCapture(0, verify_size, 0);
-            target.capture = &cap;
-            defer target.capture = null;
-            try target.forward(block[0..verify_size], 0);
-            dispatches += target.last.dispatches;
-            const verify_dt = (try io.now()) - tv0;
-            verify_seconds += verify_dt;
+            const do_pipe = self.canPipeline() and target.tap == null and (propose_size > 1) and (remaining >= verify_size + max_block) and (avail_ctx >= verify_size + max_block);
 
-            var acc: u32 = 0;
-            while (acc + 1 < verify_size) : (acc += 1) {
-                const expected = try target.next(acc);
-                if (block[1 + acc] != expected) break;
-            }
-            if (self.dcut_enabled and propose_size > 1) {
-                self.dcut.observe(draft_dt * 1000.0, verify_size, verify_dt * 1000.0, conf_buf[0 .. propose_size - 1], acc, propose_size);
-            }
-            accepted_total += acc;
+            if (do_pipe) {
+                const old_ctx_pos = self.ctx_pos;
+                const t_pipe0 = try io.now();
+                {
+                    var cap = self.makeCapture(0, verify_size, 0);
+                    target.capture = &cap;
+                    defer target.capture = null;
+                    try target.forwardAsync(block[0..verify_size], 0);
+                }
+                dispatches += target.last.dispatches;
+                const split_count = gpu.pending(target.ctx);
 
-            // Emit `anchor` + matched prefix up to EOS or `limit`.
-            out_tokens[count] = anchor;
-            count += 1;
-            if (opts.stream) |sh| try sh.on_token(sh.ctx, anchor, false);
-            var kept: u32 = 1;
-            for (0..acc) |k| {
-                const tok = block[1 + k];
-                out_tokens[count] = tok;
+                const nv = target.nextTokenView();
+                var mctx = target.ctx;
+                mctx.nano_dispatch_flags = gpu.d2_concurrent;
+                var ap_p: gpu.Params = .{
+                    .rows = verify_size,
+                    .n = max_block,
+                    .m = self.valid_vocab,
+                    .pos = old_ctx_pos,
+                    .x = nv.off,
+                    .xs = nv.stride,
+                    .y = self.off_tokens,
+                    .pad_k = self.cfg.mask_token_id,
+                };
+                try gpu.dispatch(mctx, "df_accept_and_prepare", &.{ target.arena, self.out_tokens, self.arena, self.pipe_state }, &ap_p, 32, 32);
+                mctx.nano_dispatch_flags = null;
+
+                try self.commitContext(target.ctx, verify_size, false);
+                self.ctx_pos = old_ctx_pos;
+                try self.proposeCore(target.ctx, 0, max_block, false, true, old_ctx_pos + 1, self.dcut_enabled);
+
+                var v_gpu: f64 = 0;
+                var d_gpu: f64 = 0;
+                try gpu.finishWaitSplit(target.ctx, self.d2_spin, split_count, &v_gpu, &d_gpu);
+                const pipe_dt = (try io.now()) - t_pipe0;
+                const v_ms = if (v_gpu > 0) v_gpu * 1000.0 else pipe_dt * 1000.0;
+                const d_ms = if (d_gpu > 0) d_gpu * 1000.0 else last_draft_ms;
+                if (v_gpu > 0 or d_gpu > 0) {
+                    verify_gpu_seconds += v_gpu;
+                    draft_gpu_seconds += d_gpu;
+                    verify_seconds += v_gpu;
+                    draft_seconds += d_gpu;
+                } else {
+                    verify_seconds += pipe_dt;
+                }
+
+                var acc: u32 = 0;
+                while (acc + 1 < verify_size) : (acc += 1) {
+                    const expected = try target.next(acc);
+                    if (block[1 + acc] != expected) break;
+                }
+                if (self.dcut_enabled) {
+                    self.dcut.observe(d_ms, verify_size, v_ms, conf_buf[0 .. propose_size - 1], acc, propose_size);
+                }
+                accepted_total += acc;
+
+                out_tokens[count] = anchor;
                 count += 1;
-                kept += 1;
-                const tok_eos = opts.stop_on_eos and isEos(target, tok);
-                if (opts.stream) |sh| try sh.on_token(sh.ctx, tok, tok_eos);
-                if (tok_eos) {
-                    eos = true;
+                if (opts.stream) |sh| try sh.on_token(sh.ctx, anchor, false);
+                var kept: u32 = 1;
+                for (0..acc) |k| {
+                    const tok = block[1 + k];
+                    out_tokens[count] = tok;
+                    count += 1;
+                    kept += 1;
+                    const tok_eos = opts.stop_on_eos and isEos(target, tok);
+                    if (opts.stream) |sh| try sh.on_token(sh.ctx, tok, tok_eos);
+                    if (tok_eos) {
+                        eos = true;
+                        break;
+                    }
+                }
+                last_row = kept - 1;
+                const bonus = try target.next(last_row);
+                next_token = bonus;
+
+                if (kept < verify_size) try target.rewind(pos_before + kept);
+                const ps = self.pipe_state.structs(u32);
+                if (ps[2] != acc) return error.PipelineStateMismatch;
+                if (!eos) {
+                    if (ps[3] != kept or ps[0] != old_ctx_pos + kept or ps[1] != bonus) return error.PipelineStateMismatch;
+                }
+                self.ctx_pos = old_ctx_pos + kept;
+                pending_commit = 0;
+
+                if (eos or count >= limit) break;
+                const conf_next: ?[]f32 = if (self.dcut_enabled) conf_buf[0 .. max_block - 1] else null;
+                try self.readDraftOutput(max_block, block[0..max_block], conf_next);
+                prefetched = true;
+                prefetched_size = max_block;
+                anchor = bonus;
+                last_draft_ms = d_ms;
+            } else {
+                const tv0 = try io.now();
+                {
+                    var cap = self.makeCapture(0, verify_size, 0);
+                    target.capture = &cap;
+                    defer target.capture = null;
+                    try target.forward(block[0..verify_size], 0);
+                }
+                dispatches += target.last.dispatches;
+                verify_gpu_seconds += target.last.gpu_seconds;
+                const verify_dt = (try io.now()) - tv0;
+                verify_seconds += verify_dt;
+
+                var acc: u32 = 0;
+                while (acc + 1 < verify_size) : (acc += 1) {
+                    const expected = try target.next(acc);
+                    if (block[1 + acc] != expected) break;
+                }
+                if (self.dcut_enabled and propose_size > 1) {
+                    self.dcut.observe(last_draft_ms, verify_size, verify_dt * 1000.0, conf_buf[0 .. propose_size - 1], acc, propose_size);
+                }
+                accepted_total += acc;
+
+                // Emit `anchor` + matched prefix up to EOS or `limit`.
+                out_tokens[count] = anchor;
+                count += 1;
+                if (opts.stream) |sh| try sh.on_token(sh.ctx, anchor, false);
+                var kept: u32 = 1;
+                for (0..acc) |k| {
+                    const tok = block[1 + k];
+                    out_tokens[count] = tok;
+                    count += 1;
+                    kept += 1;
+                    const tok_eos = opts.stop_on_eos and isEos(target, tok);
+                    if (opts.stream) |sh| try sh.on_token(sh.ctx, tok, tok_eos);
+                    if (tok_eos) {
+                        eos = true;
+                        break;
+                    }
+                }
+                last_row = kept - 1;
+                const bonus = try target.next(last_row);
+                next_token = bonus;
+
+                if (kept < verify_size) try target.rewind(pos_before + kept);
+                pending_commit = kept;
+
+                if (eos or count >= limit) {
+                    if (opts.commit_all and pending_commit > 0) {
+                        const td1 = try io.now();
+                        const d0 = target.ctx.stats();
+                        try self.commitContext(target.ctx, pending_commit, true);
+                        draft_gpu_seconds += target.ctx.stats().gpu_seconds - d0.gpu_seconds;
+                        pending_commit = 0;
+                        draft_seconds += (try io.now()) - td1;
+                    }
                     break;
                 }
+                anchor = bonus;
             }
-            last_row = kept - 1;
-            const bonus = try target.next(last_row);
-            next_token = bonus;
-
-            if (kept < verify_size) try target.rewind(pos_before + kept);
-            pending_commit = kept;
-
-            if (eos or count >= limit) {
-                if (opts.commit_all and pending_commit > 0) {
-                    const td1 = try io.now();
-                    try self.commitContext(target.ctx, pending_commit, true);
-                    pending_commit = 0;
-                    draft_seconds += (try io.now()) - td1;
-                }
-                break;
-            }
-            anchor = bonus;
         }
 
         return .{
@@ -1750,6 +1936,8 @@ pub const Draft = struct {
             .dispatches = dispatches,
             .draft_seconds = draft_seconds,
             .verify_seconds = verify_seconds,
+            .draft_gpu_seconds = draft_gpu_seconds,
+            .verify_gpu_seconds = verify_gpu_seconds,
         };
     }
 };
