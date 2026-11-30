@@ -21,10 +21,15 @@ kernel void mk_d2_empty(device float *arena [[buffer(0)]], constant MK &p [[buff
 // word does not carry the expected generation (the gate gave up first) every
 // output is NaN, so the forward's argmax returns the non-finite sentinel, and
 // gate[1] is set so the host knows to recompute the token synchronously.
-kernel void mk_d2_gate_packed(device atomic_uint *gate [[buffer(0)]], constant MK &p [[buffer(8)]],
+// Pass `arena` so Metal tracks the RAW hazard against the previous forward's
+// argmax write instead of scheduling the next gate's spin loop alongside it.
+kernel void mk_d2_gate_packed(device atomic_uint *gate [[buffer(0)]],
+                              device const uint *arena [[buffer(1)]],
+                              constant MK &p [[buffer(8)]],
                               uint i [[thread_position_in_grid]]) {
     if (i != 0) return;
     uint it = 0;
+    if (p.flags == 0xffffffffu) it += arena[0];
     for (; it < p.n; ++it)
         if ((atomic_load_explicit(gate, memory_order_relaxed) >> 20) == p.every) break;
     atomic_store_explicit(gate + 2, it, memory_order_relaxed);

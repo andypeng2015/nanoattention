@@ -107,16 +107,19 @@ test "decode climb 2: the gate passes on its generation and gives up after its b
     defer ctx.deinit();
     const gate = try ctx.alloc(16);
     defer gate.deinit();
+    const arena = try ctx.alloc(4);
+    defer arena.deinit();
+    arena.structs(u32)[0] = 0;
     for ([_][:0]const u8{"mk_d2_gate_packed"}) |kernel| {
         @memset(gate.structs(u32), 0);
         gate.structs(u32)[0] = 5 << 20 | 1234;
         var p: gpu.Params = .{ .every = 5, .n = 1000 };
-        try gpu.dispatch(ctx, kernel, &.{gate}, &p, 32, 32);
+        try gpu.dispatch(ctx, kernel, &.{ gate, arena }, &p, 32, 32);
         try ctx.finish();
         try testing.expectEqual(@as(u32, 0), gate.structs(u32)[2]);
         try testing.expectEqual(@as(u32, 5 << 20 | 1234), gate.structs(u32)[0]);
         p.every = 6;
-        try gpu.dispatch(ctx, kernel, &.{gate}, &p, 32, 32);
+        try gpu.dispatch(ctx, kernel, &.{ gate, arena }, &p, 32, 32);
         try ctx.finish();
         try testing.expectEqual(@as(u32, 1000), gate.structs(u32)[2]);
         try testing.expectEqual(@as(u32, 5 << 20 | 1234), gate.structs(u32)[0]);

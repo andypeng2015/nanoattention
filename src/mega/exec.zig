@@ -232,6 +232,10 @@ pub const Engine = struct {
     d2_ahead_dispatches: u64 = 0,
     /// Gated forwards recomputed synchronously because the gate gave up first.
     d2_redos: u64 = 0,
+    d2_gate_disabled: bool = false,
+    d2_ungated_s: f64 = 0,
+    d2_slow_streak: u32 = 0,
+    d2_gate_spins_max: u32 = 0,
     /// The argmax word of the last gated forward, read once when it was written
     /// (a later forward may reuse the arena word); null after any other forward.
     d2_last: ?u32 = null,
@@ -1030,6 +1034,8 @@ pub const Engine = struct {
             if (mb) |buf| @memset(buf.floats(), 0);
         };
         self.d2_last = null;
+        self.d2_slow_streak = 0;
+        self.d2_ungated_s = 0;
         self.position = 0;
         self.failed = false;
         self.out_first = 0;
@@ -1089,6 +1095,8 @@ pub const Engine = struct {
         self.position = position;
         self.failed = false;
         self.d2_last = null;
+        self.d2_slow_streak = 0;
+        self.d2_ungated_s = 0;
         self.out_first = 0;
         self.out_end = 0;
     }
@@ -1166,11 +1174,13 @@ pub const Engine = struct {
         errdefer self.failed = true;
         // decode climb 2 (knob d2_gate): single-row forwards with logits go gated;
         // anything else first settles a forward waiting at the gate.
-        if (self.d2_gate_buf != null) {
+        if (self.d2_gate_buf != null and !self.d2_gate_disabled) {
             if (wait_finish and T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null) return d2GatedForward(self, tokens[0]);
             try self.d2Settle();
-            self.d2_last = null;
+        } else if (self.d2_ahead != null) {
+            try self.d2Settle();
         }
+        self.d2_last = null;
         const tok = self.words(self.program.tokens);
         const words_ = self.arena.structs(u32);
         for (tokens, 0..) |t, i| words_[tok.off + i * tok.stride] = t;
@@ -4042,6 +4052,18 @@ fn encodeAttnPrep(self: *Engine, i: u32, row0: u32, rows: u32) !void {
 /// run), and return. Buffer failures surface at the next reap or settle. A
 /// non-finite result whose embedding saw a stale generation (the gate gave up
 /// before the host opened it) is recomputed synchronously.
+pub fn isSlowGatedToken(spins: u32, spins_limit: u32, token_s: f64, ungated_s: f64) bool {
+    if (spins_limit <= 16) return false;
+    const high_spins = spins >= spins_limit / 2;
+    const slow_wall = ungated_s > 0 and token_s > ungated_s * 1.45;
+    return high_spins or slow_wall;
+}
+
+pub fn shouldDisableD2Gate(spins_limit: u32, redos: u64, slow_streak: u32) bool {
+    if (spins_limit <= 16) return false;
+    return redos >= 2 or slow_streak >= 3;
+}
+
 fn d2GatedForward(self: *Engine, token: u32) !void {
     const gate = self.d2_gate_buf.?;
     const gw = gate.structs(u32);
@@ -4054,6 +4076,7 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
     // Launches of the forward that computes this token (encoded now or by the previous call).
     var own_dispatches: u64 = self.d2_ahead_dispatches;
     if (self.d2_ahead != null and self.d2_ahead.? != pos) try self.d2Settle();
+    const was_gated = self.d2_ahead != null;
     watch.* = sentinel;
     if (self.d2_ahead) |_| {
         @atomicStore(u32, &gw[0], self.d2_ahead_gen << @intCast(inkling_plan.d2_gen_shift) | token, .release);
@@ -4101,6 +4124,26 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
         result = watch.*;
         if (result == sentinel) return error.GateProtocol;
     }
+    const t_end = io.now() catch t_done;
+    const token_s = t_end - t_begin;
+    if (!was_gated) {
+        if (token_s > 0) self.d2_ungated_s = if (self.d2_ungated_s == 0) token_s else @min(self.d2_ungated_s, token_s);
+    } else {
+        const spins = @atomicLoad(u32, &gw[2], .acquire);
+        self.d2_gate_spins_max = @max(self.d2_gate_spins_max, spins);
+        if (self.knobs.d2_gate_spins > 16) {
+            if (isSlowGatedToken(spins, self.knobs.d2_gate_spins, token_s, self.d2_ungated_s)) {
+                self.d2_slow_streak += 1;
+            } else {
+                self.d2_slow_streak = 0;
+            }
+            if (shouldDisableD2Gate(self.knobs.d2_gate_spins, self.d2_redos, self.d2_slow_streak)) {
+                try self.d2Settle();
+                self.d2_gate_disabled = true;
+                std.debug.print("nano: d2_gate auto-disabled (redos={d}, spins={d}/{d}); falling back to ungated decode\n", .{ self.d2_redos, spins, self.knobs.d2_gate_spins });
+            }
+        }
+    }
     self.d2_last = result;
     const after = self.ctx.stats();
     self.last = .{ .dispatches = own_dispatches, .submissions = 1, .gpu_seconds = after.gpu_seconds - before.gpu_seconds, .encode_seconds = t_encoded - t_begin, .wait_seconds = t_done - t_encoded };
@@ -4144,10 +4187,9 @@ fn d2Encode(self: *Engine, pos: u32, gen: ?u32) !void {
     if (self.lsa_slot_valid) |sv| @memset(sv, null);
     self.force_barrier = false;
     if (gen) |g| {
-        if (self.independent_launches != null) self.ctx.nano_dispatch_flags = gpu.d2_concurrent;
-        defer self.ctx.nano_dispatch_flags = null;
+        // Keep mk_d2_gate_packed sequential on `arena` (no d2_concurrent) so Metal tracks the RAW hazard from CB(k).
         var p: gpu.Params = .{ .every = g, .n = self.knobs.d2_gate_spins };
-        try gpu.dispatch(self.ctx, "mk_d2_gate_packed", &.{self.d2_gate_buf.?}, &p, 32, 32);
+        try gpu.dispatch(self.ctx, "mk_d2_gate_packed", &.{ self.d2_gate_buf.?, self.arena }, &p, 32, 32);
     }
     for (self.steps, 0..) |step, step_i| {
         if (self.independent_launches) |v| {
@@ -4908,4 +4950,18 @@ test "Engine stripeParts, maxStripeParts, and 1M context LsaScratchLayout" {
     try std.testing.expect(lay.total_bytes > 0);
     try std.testing.expect(lay.score_tiles_x >= 256);
     try std.testing.expectEqual(@as(u32, 321), lay.list_stride);
+}
+
+test "Engine d2_gate backoff helpers preserve spins<=16 stress tests and disable on redos or slow streaks" {
+    try std.testing.expect(!isSlowGatedToken(1, 1, 0.2, 0.02));
+    try std.testing.expect(!shouldDisableD2Gate(1, 16, 10));
+    try std.testing.expect(!shouldDisableD2Gate(16, 5, 5));
+
+    try std.testing.expect(!isSlowGatedToken(50_000, 200_000, 0.021, 0.018));
+    try std.testing.expect(isSlowGatedToken(100_000, 200_000, 0.018, 0.018));
+    try std.testing.expect(isSlowGatedToken(10, 20_000_000, 0.080, 0.020));
+
+    try std.testing.expect(!shouldDisableD2Gate(200_000, 1, 2));
+    try std.testing.expect(shouldDisableD2Gate(200_000, 2, 0));
+    try std.testing.expect(shouldDisableD2Gate(20_000_000, 0, 3));
 }

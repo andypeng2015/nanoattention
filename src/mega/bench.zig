@@ -167,7 +167,7 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
             } else if (draft == null and decode.len > 0) {
                 const n: f64 = @floatFromInt(decode.len);
                 const us = 1e6 / n;
-                std.debug.print("{{\"type\":\"nano_decode_detail\",\"prompt_tokens\":{d},\"wall_us\":{d:.2},\"encode_us\":{d:.2},\"wait_us\":{d:.2},\"gpu_us\":{d:.2},\"other_us\":{d:.2},\"gate_redos\":{d},\"dispatches\":{d:.1}}}\n", .{ input.prompt_tokens, (t2 - t1) * us, detail[0] * us, detail[1] * us, detail[2] * us, (t2 - t1 - detail[0] - detail[1]) * us, engine.d2_redos, @as(f64, @floatFromInt(decode_dispatches)) / n });
+                std.debug.print("{{\"type\":\"nano_decode_detail\",\"prompt_tokens\":{d},\"wall_us\":{d:.2},\"encode_us\":{d:.2},\"wait_us\":{d:.2},\"gpu_us\":{d:.2},\"other_us\":{d:.2},\"gate_redos\":{d},\"gate_spins_max\":{d},\"gate_disabled\":{},\"dispatches\":{d:.1}}}\n", .{ input.prompt_tokens, (t2 - t1) * us, detail[0] * us, detail[1] * us, detail[2] * us, (t2 - t1 - detail[0] - detail[1]) * us, engine.d2_redos, engine.d2_gate_spins_max, engine.d2_gate_disabled, @as(f64, @floatFromInt(decode_dispatches)) / n });
             }
         }
         if (rep == 0) {
