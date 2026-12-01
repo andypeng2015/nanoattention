@@ -34,6 +34,8 @@ quantized projections, expert routing, and the vocabulary head on the GPU.
 handle tokenization, chat templates, and the local HTTP bridge—not model math.
 This is a focused, single-sequence inference engine, not a general tensor framework.
 
+A third executable, `parakeet`, transcribes speech with NVIDIA's Parakeet (FastConformer encoder, RNN-T head): the encoder in Metal, features and decoding on the host, and a `parakeet` module other Zig packages link. See [docs/PARAKEET.md](docs/PARAKEET.md).
+
 ## Quick start
 
 ### 1. Build the engine
