@@ -34,6 +34,8 @@ quantized projections, expert routing, and the vocabulary head on the GPU.
 handle tokenization, chat templates, and the local HTTP bridge—not model math.
 This is a focused, single-sequence inference engine, not a general tensor framework.
 
+A third executable, `parakeet`, transcribes speech with NVIDIA's Parakeet (FastConformer encoder, RNN-T head): the encoder in Metal, features and decoding on the host, and a `parakeet` module other Zig packages link. See [docs/PARAKEET.md](docs/PARAKEET.md).
+
 ## Quick start
 
 ### 1. Build the engine
@@ -394,6 +396,34 @@ At 32K long-context needle retrieval with auto LSA (`nano_eval.py --suite long`)
 See [`src/mega/presets/inkling.json`](src/mega/presets/inkling.json), the MAP-Elites QD grid across 4K/16K/32K in [`benchmarks/inkling-qd/elites.md`](benchmarks/inkling-qd/elites.md), the Lean 4 contracts in [`proofs/Inkling.lean`](proofs/Inkling.lean) (`59` public / `65` total theorems) and [`proofs/Speculative.lean`](proofs/Speculative.lean) (`18` theorems), and [`docs/MEGAKERNEL.md`](docs/MEGAKERNEL.md).
 
 **Parity & limits:** `inkling.json` preserves exact greedy token parity across `bf16_verify_mma` + `dflash_dcut` (`0` parity failures across Suite A and Suite B `32K/64K/131K`), is bit-identical (`max_abs = 0.0`) on `bf16_verify_mma=false` to pre-Qwegn `megakernel-v1` across `cake_toks` (`feed=1, 8`), `real_512` (`feed=512`, `560/560` top-1, `32/32` greedy), and `long_real` (`feed=512`, `568/568` top-1, `32/32` greedy), matches `64/64` greedy tokens on `cake_toks` against baseline, and passes [`tools/nano_inkling_attention_check.py`](tools/nano_inkling_attention_check.py) (`24/24` top-1 agreement across six arm pairs). Native `--draft` DFlash 2 speculative decoding and the native `inkling2_vision` image encoder (`--image` / `--max-image-tokens` in `nano run`/`chat`, `images` in `nano session`, OpenAI `image_url` in `tools/inkling_adapter.py`, and `nano_generate_multimodal` in `include/nano.h`) are wired; the checkpoint's bundled `mtp.safetensors` drafter remains separate.
+
+## Speech: Parakeet (`parakeet`)
+
+#### `v0.3.5`: NVIDIA Parakeet Unified English on Metal
+
+A third engine, [`src/parakeet`](src/parakeet), transcribes 16 kHz speech with NVIDIA's `parakeet-unified-en-0.6b` (FastConformer encoder, RNN-T head). Design, correctness and measurements: [`docs/PARAKEET.md`](docs/PARAKEET.md).
+
+```sh
+zig build parakeet -Doptimize=ReleaseFast
+zig-out/bin/parakeet convert parakeet-unified-en-0.6b-Q8_0.gguf checkpoint/   # once: config.json + model.safetensors
+zig-out/bin/parakeet transcribe checkpoint/ clip.wav
+```
+
+- **Encoder in Metal:** the `dw_striding` subsampler and 24 conformer blocks (relative-position attention, folded batch norm) as `simdgroup_float8x8` kernels over 8-bit affine weights, through the shared [`src/metal.m`](src/metal.m) bridge; 23 launches a block.
+- **Front end and decoder on the host:** log-mel features, and a greedy RNN-T decode (2-layer LSTM predictor, joint) with per-token cached gates.
+- **Weights through the shared `Store`:** the published Q8_0 file is re-contained once into safetensors (`parakeet convert`, or [`tools/parakeet_convert.py`](tools/parakeet_convert.py); the two write the same bytes).
+- **A module for apps:** `build.zig.zon` and a `parakeet` module (`Model.load`, `transcribe`) so a Zig app links the engine directly.
+- **Checked against a host reference:** `--compare` runs the CPU reference encoder beside Metal (largest difference 4.5e-6); transcripts match transcribe.cpp character for character on the clips tried.
+
+M4 Pro, `ReleaseFast`, milliseconds for the whole clip:
+
+| clip | this engine | transcribe.cpp (Metal, same weights) |
+| --- | ---: | ---: |
+| 5.8 s sentence | 50.1 to 51.2 | 54.5 to 66.9 |
+| `jfk.wav` (11 s) | 68.5 to 70.1 | 82.2 to 87.1 |
+| `dots.wav` (35 s) | 209.1 to 209.6 | 249.3 to 323.9 |
+
+One machine, three interleaved rounds: a measurement, not a benchmark suite. English only, clips up to 123 s, greedy decoding.
 
 ## Development
 

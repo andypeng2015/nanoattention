@@ -147,12 +147,40 @@ pub fn build(b: *std.Build) void {
     nano_tests.step.dependOn(&proofs.step);
     const run_nano_tests = b.addRunArtifact(nano_tests);
     b.step("test-mega", "Run megakernel IR, front-end, state and headless Metal kernel tests").dependOn(&run_nano_tests.step);
+    // parakeet: speech to text (src/parakeet). Its own kernel library over the
+    // shared bridge and weight store; it uses none of the Lean-generated
+    // bindings, so it builds and tests without them (`zig build parakeet`).
+    const parakeet_module = b.createModule(.{
+        .root_source_file = b.path("src/parakeet/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "weights", .module = shared }},
+    });
+    addMetalSdk(b, parakeet_module, sdk);
+    // The same engine as a module for other packages: `b.dependency("nanoattention", ...)
+    // .module("parakeet")` is src/parakeet/asr.zig with the bridge compiled in.
+    const parakeet_lib = b.addModule("parakeet", .{
+        .root_source_file = b.path("src/parakeet/asr.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "weights", .module = shared }},
+    });
+    addMetalSdk(b, parakeet_lib, sdk);
+    const parakeet = b.addExecutable(.{ .name = "parakeet", .root_module = parakeet_module });
+    b.installArtifact(parakeet);
+    b.step("parakeet", "Build only zig-out/bin/parakeet").dependOn(&b.addInstallArtifact(parakeet, .{}).step);
+    const parakeet_tests = b.addTest(.{ .root_module = parakeet_module });
+    const run_parakeet_tests = b.addRunArtifact(parakeet_tests);
+    b.step("test-parakeet", "Run the Parakeet front end, decoder and headless Metal kernel tests").dependOn(&run_parakeet_tests.step);
     const tests = b.addTest(.{ .root_module = module });
     tests.step.dependOn(&proofs.step);
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run checkpoint and headless Metal kernel tests");
     test_step.dependOn(&run_tests.step);
     test_step.dependOn(&run_nano_tests.step);
+    test_step.dependOn(&run_parakeet_tests.step);
     const parity = b.addSystemCommand(&.{"python3"});
     parity.addFileArg(b.path("tools/verify.py"));
     parity.addArtifactArg(exe);
