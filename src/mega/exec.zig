@@ -230,6 +230,13 @@ pub const Engine = struct {
     d2_ahead: ?u32 = null,
     d2_ahead_gen: u32 = 0,
     d2_ahead_dispatches: u64 = 0,
+    /// The last gated forward's logits on the host (`d2Keep`), its token and its
+    /// position: the forward waiting at the gate writes the same arena words when
+    /// it runs, and a caller may read `logits` at any time after `forward` returns.
+    d2_logits: ?[]f32 = null,
+    d2_kept: bool = false,
+    d2_last_token: u32 = 0,
+    d2_last_pos: u32 = 0,
     /// Gated forwards recomputed synchronously because the gate gave up first.
     d2_redos: u64 = 0,
     d2_gate_disabled: bool = false,
@@ -509,6 +516,8 @@ pub const Engine = struct {
         const d2_gate_buf: ?metal.Buffer = if (knobs.d2_gate and program.meta.vocab <= inkling_plan.d2_max_vocab and d2GateSafe(program, batch, context)) try ctx.alloc(16) else null;
         errdefer if (d2_gate_buf) |b| b.deinit();
         if (d2_gate_buf) |b| @memset(b.structs(u32), 0);
+        const d2_logits: ?[]f32 = if (d2_gate_buf != null) try gpa.alloc(f32, program.logits.width) else null;
+        errdefer if (d2_logits) |l| gpa.free(l);
 
         // climb 2, exact prefill: room for the widest q4 linear input.
         var x2prep: ?metal.Buffer = null;
@@ -914,6 +923,7 @@ pub const Engine = struct {
             .splitk = splitk,
             .splitk_mma = splitk_mma,
             .d2_gate_buf = d2_gate_buf,
+            .d2_logits = d2_logits,
             .x2prep = x2prep,
             .x2att = x2att,
             .x2att_stride = x2att_stride,
@@ -949,9 +959,10 @@ pub const Engine = struct {
     }
 
     pub fn deinit(self: *Engine) void {
-        self.d2Settle() catch {}; // decode climb 2: no committed work may outlive the buffers
+        self.d2Release() catch {}; // decode climb 2: no committed work may outlive the buffers
         if (self.d2_redos != 0) std.debug.print("nano: d2_gate recomputed {d} token(s) whose gate gave up first\n", .{self.d2_redos});
         if (self.d2_gate_buf) |b| b.deinit();
+        if (self.d2_logits) |l| self.gpa.free(l);
         self.arena.deinit();
         self.tables.deinit();
         for (self.caches) |c| if (c) |b| b.deinit();
@@ -1012,7 +1023,7 @@ pub const Engine = struct {
         if (new_position > self.position) return error.InvalidRewindPosition;
         if (new_position == self.position) return;
         for (self.program.states) |s| if (s.kind == .recurrent) return error.UnsupportedRewind;
-        try self.d2Settle();
+        try self.d2Release();
         const rewound = self.position - new_position;
         if (rewound > self.batch) return error.InvalidRewindDistance;
         self.d2_last = null;
@@ -1027,7 +1038,7 @@ pub const Engine = struct {
     /// Logical reset: positions >= 0 are rewritten before any read, and conv
     /// reads of negative positions are zeros, so stale rows are never observed.
     pub fn reset(self: *Engine) void {
-        self.d2Settle() catch {
+        self.d2Release() catch {
             self.failed = true;
         };
         for (self.program.states, self.caches) |s, mb| if (s.kind == .recurrent) {
@@ -1101,11 +1112,51 @@ pub const Engine = struct {
         self.out_end = 0;
     }
 
-    /// decode climb 2 (knob d2_gate): open a gate still waiting (its forward runs on
-    /// the last token and writes only state at a position not yet committed, which
-    /// the next forward there rewrites before reading), then wait for every
-    /// committed buffer.
+    /// decode climb 2 (knob d2_gate): nothing left at the gate, and the last gated
+    /// forward's logits still readable afterwards: they are kept first, since the
+    /// forward released here writes the same arena words.
     pub fn d2Settle(self: *Engine) !void {
+        if (self.d2_ahead != null) try self.d2Keep();
+        try self.d2Release();
+    }
+
+    /// The last gated forward's logits, copied to the host while they are still its
+    /// own. Its buffer has to have completed (all but the one waiting at the gate).
+    /// The waiting forward's embedding raises gate[1] before anything else of it
+    /// runs, so a copy made with gate[1] still clear is whole; if that gate gave up
+    /// first, the token is recomputed with nothing waiting behind it, as a token
+    /// whose own gate gave up is.
+    fn d2Keep(self: *Engine) !void {
+        const kept = self.d2_logits orelse return;
+        const last = self.d2_last orelse return;
+        if (self.d2_kept) return;
+        const gw = self.d2_gate_buf.?.structs(u32);
+        const ahead = self.d2_ahead != null;
+        if (gpu.pending(self.ctx) > @intFromBool(ahead)) try gpu.drain(self.ctx, @intFromBool(ahead));
+        const lw = self.words(self.program.logits);
+        const live = self.arena.floats()[lw.off..][0..kept.len];
+        @memcpy(kept, live);
+        if (ahead and @atomicLoad(u32, &gw[1], .acquire) != 0) {
+            @atomicStore(u32, &gw[1], 0, .release);
+            try self.d2Release();
+            self.d2_redos += 1;
+            const nx = self.words(self.program.next);
+            const watch: *volatile u32 = @ptrCast(&self.arena.structs(u32)[nx.off]);
+            watch.* = 0xfffffffe;
+            const tok = self.words(self.program.tokens);
+            self.arena.structs(u32)[tok.off] = self.d2_last_token;
+            try d2Encode(self, self.d2_last_pos, null);
+            try self.ctx.finish();
+            if (watch.* != last) return error.GateProtocol;
+            @memcpy(kept, live);
+        }
+        self.d2_kept = true;
+    }
+
+    /// Open a gate still waiting (its forward runs on the last token and writes only
+    /// state at a position not yet committed, which the next forward there rewrites
+    /// before reading, and the arena's logits), then wait for every committed buffer.
+    fn d2Release(self: *Engine) !void {
         if (self.d2_gate_buf) |g| if (self.d2_ahead != null) {
             const gw = g.structs(u32);
             @atomicStore(u32, &gw[0], self.d2_ahead_gen << @intCast(inkling_plan.d2_gen_shift) | (gw[0] & inkling_plan.d2_token_mask), .release);
@@ -1176,9 +1227,9 @@ pub const Engine = struct {
         // anything else first settles a forward waiting at the gate.
         if (self.d2_gate_buf != null and !self.d2_gate_disabled) {
             if (wait_finish and T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null) return d2GatedForward(self, tokens[0]);
-            try self.d2Settle();
+            try self.d2Release();
         } else if (self.d2_ahead != null) {
-            try self.d2Settle();
+            try self.d2Release();
         }
         self.d2_last = null;
         const tok = self.words(self.program.tokens);
@@ -1503,10 +1554,15 @@ pub const Engine = struct {
     }
 
     /// All-vocabulary logits of batch row `row` of the last forward.
-    pub fn logits(self: *const Engine, row: u32) ![]const f32 {
+    pub fn logits(self: *Engine, row: u32) ![]const f32 {
         if (row < self.out_first or row >= self.out_end) return error.NoLogitsForRow;
-        // decode climb 2 (d2_gate): the last forward's buffer must have completed
-        // (all but the one waiting at the gate).
+        // decode climb 2 (d2_gate): a gated forward's logits are the host's copy; the
+        // arena's go to the forward waiting at the gate as soon as it runs.
+        if (self.d2_last != null) if (self.d2_logits) |kept| {
+            try self.d2Keep();
+            return kept;
+        };
+        // Otherwise the last forward's buffer must have completed.
         if (gpu.pending(self.ctx) > @intFromBool(self.d2_ahead != null)) try gpu.drain(self.ctx, @intFromBool(self.d2_ahead != null));
         const w = self.words(self.program.logits);
         return self.arena.floats()[w.off + row * w.stride ..][0..self.program.logits.width];
@@ -4075,8 +4131,14 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
     const t_begin = io.now() catch 0;
     // Launches of the forward that computes this token (encoded now or by the previous call).
     var own_dispatches: u64 = self.d2_ahead_dispatches;
-    if (self.d2_ahead != null and self.d2_ahead.? != pos) try self.d2Settle();
+    // The last forward's logits are not wanted past this point.
+    self.d2_last = null;
+    self.d2_kept = false;
+    if (self.d2_ahead != null and self.d2_ahead.? != pos) try self.d2Release();
     const was_gated = self.d2_ahead != null;
+    // With no forward waiting, a raised gate[1] is left over from one that gave up
+    // and was released: from here on it has to mean a forward committed in this call.
+    if (!was_gated) @atomicStore(u32, &gw[1], 0, .release);
     watch.* = sentinel;
     if (self.d2_ahead) |_| {
         @atomicStore(u32, &gw[0], self.d2_ahead_gen << @intCast(inkling_plan.d2_gen_shift) | token, .release);
@@ -4113,7 +4175,7 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
         try gpu.drain(self.ctx, @intFromBool(ahead));
         if (@atomicLoad(u32, &gw[1], .acquire) != 0) {
             @atomicStore(u32, &gw[1], 0, .release);
-            try self.d2Settle();
+            try self.d2Release();
             self.d2_redos += 1;
             watch.* = sentinel;
             const tok = self.words(self.program.tokens);
@@ -4124,6 +4186,10 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
         result = watch.*;
         if (result == sentinel) return error.GateProtocol;
     }
+    // From here `next` and `logits` are this token's (d2Settle below keeps the logits).
+    self.d2_last = result;
+    self.d2_last_token = token;
+    self.d2_last_pos = pos;
     const t_end = io.now() catch t_done;
     const token_s = t_end - t_begin;
     if (!was_gated) {
@@ -4144,7 +4210,6 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
             }
         }
     }
-    self.d2_last = result;
     const after = self.ctx.stats();
     self.last = .{ .dispatches = own_dispatches, .submissions = 1, .gpu_seconds = after.gpu_seconds - before.gpu_seconds, .encode_seconds = t_encoded - t_begin, .wait_seconds = t_done - t_encoded };
     self.position = pos + 1;

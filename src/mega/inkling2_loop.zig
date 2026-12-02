@@ -969,6 +969,8 @@ test "inkling plan Lean bindings match geometry and scheduling helpers" {
     try std.testing.expectEqual(@as(u32, 3126), ip.argmaxSpan(200058));
 }
 
+extern "c" fn usleep(usec: c_uint) c_int;
+
 test "Inkling fixture d2_gate, decode_argmax and concurrent_scratch match reference bit-for-bit including forced redos and reset" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1029,6 +1031,54 @@ test "Inkling fixture d2_gate, decode_argmax and concurrent_scratch match refere
     }
 
     // Separate sequential runs avoid sharing pending command-buffer queue slots between engines.
+    {
+        // The next token's forward is committed before this token's logits are read. A
+        // caller slower than the gate's patience (a sampler at work, a busy host) must
+        // still read this token's logits, not what the forward that gave up wrote there.
+        var slow = try Engine.init(gpa, &p, ctx, &store, .{
+            .batch = 8,
+            .concurrent_scratch = true,
+            .scratch_reuse = true,
+            .decode_argmax = 1,
+            .d2_gate = true,
+            .d2_gate_spins = 16,
+            .conv_ring = true,
+        }, 12);
+        defer slow.deinit();
+        try slow.forward(seq[0..4], 3);
+        for (seq[4..], 1..) |t, k| {
+            try slow.forward(&.{t}, 0);
+            if (k % 2 == 1) _ = usleep(20_000);
+            try std.testing.expectEqual(exp_next1[k], try slow.next(0));
+            try std.testing.expectEqualSlices(f32, exp_logits1[k * V ..][0..V], try slow.logits(0));
+        }
+        _ = usleep(20_000);
+        try std.testing.expectEqualSlices(f32, exp_logits1[(seq.len - 4) * V ..][0..V], try slow.logits(0));
+        // Settling the gate runs the forward that was waiting; the logits stay this token's.
+        try slow.d2Settle();
+        try std.testing.expectEqualSlices(f32, exp_logits1[(seq.len - 4) * V ..][0..V], try slow.logits(0));
+    }
+
+    {
+        // The same at the gate's usual patience, with the gate settled before each read.
+        var settled = try Engine.init(gpa, &p, ctx, &store, .{
+            .batch = 8,
+            .concurrent_scratch = true,
+            .scratch_reuse = true,
+            .decode_argmax = 1,
+            .d2_gate = true,
+            .conv_ring = true,
+        }, 12);
+        defer settled.deinit();
+        try settled.forward(seq[0..4], 3);
+        for (seq[4..], 1..) |t, k| {
+            try settled.forward(&.{t}, 0);
+            try settled.d2Settle();
+            try std.testing.expectEqual(exp_next1[k], try settled.next(0));
+            try std.testing.expectEqualSlices(f32, exp_logits1[k * V ..][0..V], try settled.logits(0));
+        }
+    }
+
     {
         var gated = try Engine.init(gpa, &p, ctx, &store, .{
             .batch = 8,

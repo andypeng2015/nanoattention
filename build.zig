@@ -155,7 +155,8 @@ pub fn build(b: *std.Build) void {
     const smoke_mac = addSmokeExe(b, "nano-c-smoke", target, optimize, sdk, nano_lib);
     smoke_mac.step.dependOn(&proofs.step);
     b.step("c-smoke", "Build native macOS C API smoke test").dependOn(&b.addInstallArtifact(smoke_mac, .{}).step);
-    const nano_tests = b.addTest(.{ .root_module = nano_module });
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the megakernel tests whose names contain this") orelse &.{};
+    const nano_tests = b.addTest(.{ .root_module = nano_module, .filters = test_filters });
     nano_tests.step.dependOn(&proofs.step);
     const run_nano_tests = b.addRunArtifact(nano_tests);
     b.step("test-mega", "Run megakernel IR, front-end, state and headless Metal kernel tests").dependOn(&run_nano_tests.step);
