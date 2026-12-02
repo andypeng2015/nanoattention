@@ -107,6 +107,16 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
+    // The imported speech commands use nano's existing Metal bridge.
+    const parakeet_cli = b.createModule(.{
+        .root_source_file = b.path("src/parakeet/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "weights", .module = shared }},
+    });
+    nano_module.addImport("parakeet_cli", parakeet_cli);
+    nano_module.linkFramework("Accelerate", .{});
+
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -139,7 +149,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(speculative_bench);
     const nano = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
     nano.step.dependOn(&proofs.step);
-    b.installArtifact(nano);
+    const install_nano = b.addInstallArtifact(nano, .{});
+    b.getInstallStep().dependOn(&install_nano.step);
+    b.step("nano", "Build only zig-out/bin/nano").dependOn(&install_nano.step);
     const smoke_mac = addSmokeExe(b, "nano-c-smoke", target, optimize, sdk, nano_lib);
     smoke_mac.step.dependOn(&proofs.step);
     b.step("c-smoke", "Build native macOS C API smoke test").dependOn(&b.addInstallArtifact(smoke_mac, .{}).step);

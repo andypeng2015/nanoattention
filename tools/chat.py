@@ -17,7 +17,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("prompt")
-    parser.add_argument("--binary", type=Path, default=Path(__file__).resolve().parents[1] / "zig-out/bin/flint")
+    executables = parser.add_mutually_exclusive_group()
+    executables.add_argument("--nano", type=Path, help="path to nano (runs nano flint)")
+    executables.add_argument("--binary", type=Path, help="path to a standalone Flint executable")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--context", type=int, default=2048)
     parser.add_argument("--timeout", type=float, default=300)
@@ -31,6 +33,13 @@ def main():
         parser.error("--resident-row-tile requires --resident-workers")
     if args.staged_row_tile != 1 and args.resident_workers:
         parser.error("nondefault --staged-row-tile conflicts with --resident-workers")
+    bin_dir = Path(__file__).resolve().parents[1] / "zig-out/bin"
+    if args.binary is not None:
+        command = [str(args.binary.resolve())]
+    elif args.nano is not None or (bin_dir / "nano").is_file():
+        command = [str((args.nano or bin_dir / "nano").resolve()), "flint"]
+    else:
+        command = [str((bin_dir / "flint").resolve())]
     resident_flags = ([] if args.resident_workers is None else
                       ["--resident-workers", str(args.resident_workers),
                        "--resident-row-tile", str(args.resident_row_tile)])
@@ -56,7 +65,7 @@ def main():
         prompt = Path(temp) / "prompt.json"
         prompt.write_text(json.dumps(tokens))
         result = subprocess.run([
-            str(args.binary.resolve()), "generate", str(args.checkpoint.resolve()),
+            *command, "generate", str(args.checkpoint.resolve()),
             "--tokens-file", str(prompt), "--max-tokens", str(args.max_tokens),
             "--context", str(args.context), *resident_flags,
         ], text=True, stdout=subprocess.PIPE, timeout=args.timeout, check=True)

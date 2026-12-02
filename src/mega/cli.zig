@@ -5,6 +5,7 @@
 //! build time) around the same engine `nano session` drives. Greedy decoding
 //! is the engine's GPU argmax; sampling reads the logits back (sample.zig).
 const std = @import("std");
+const builtin = @import("builtin");
 const exec = @import("exec.zig");
 const loader = @import("loader.zig");
 const frontend = @import("frontend.zig");
@@ -19,7 +20,7 @@ const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
 const Allocator = std.mem.Allocator;
 
-pub const version = "0.3.6";
+pub const version = "0.3.6.1";
 const exact_preset = @embedFile("presets/exact.json");
 const mlx_preset = @embedFile("presets/mlx-prefill.json");
 const inkling_preset = @embedFile("presets/inkling.json");
@@ -29,7 +30,7 @@ extern "c" fn read(c_int, [*]u8, usize) isize;
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 
 const usage =
-    \\nano: language models on Apple Silicon (Zig + Metal). Text in, text out.
+    \\nano: local inference on Apple Silicon (Zig + Metal).
     \\  nano run [MODEL] "prompt"       one reply, streamed to standard output
     \\  nano chat [MODEL]               a conversation (interactive, or one turn per input line)
     \\  nano tokenize [MODEL] "text"    token ids as a JSON array
@@ -38,6 +39,18 @@ const usage =
     \\MODEL is a checkpoint folder (config.json, tokenizer.json, weights). If omitted:
     \\$NANO_MODEL, then $LFM3_CHECKPOINT. See docs/CLI.md.
     \\
+;
+
+const macos_usage =
+    \\  nano transcribe [CHECKPOINT] FILE.wav   transcribe speech with Parakeet
+    \\  nano convert MODEL.gguf OUT_DIR        convert a Parakeet GGUF checkpoint
+    \\  nano parakeet inspect CHECKPOINT       show Parakeet checkpoint details
+    \\  nano flint COMMAND ...                 run Recursive Flint
+    \\Transcription uses $NANO_PARAKEET_MODEL or ./checkpoint when CHECKPOINT is omitted.
+    \\
+;
+
+const engine_heading =
     \\Engine commands (token ids in JSON files):
     \\
 ;
@@ -109,19 +122,36 @@ const detokenize_help =
 ;
 
 const Command = enum { run, chat, tokenize, detokenize };
+const SpeechCommand = enum { transcribe, convert, parakeet };
 
 /// Called by main.zig before its own commands; true when the command was handled here.
 pub fn dispatch(init: std.process.Init, args_in: std.process.Args.Iterator, engine_usage: []const u8) !bool {
     var args = args_in;
-    const first = args.next() orelse {
-        try io.out(usage);
-        try io.out(engine_usage);
-        return true;
-    };
+    const first = args.next() orelse "--help";
     if (eql(first, "--help") or eql(first, "-h") or eql(first, "help")) {
         try io.out(usage);
+        if (builtin.os.tag == .macos) try io.out(macos_usage);
+        try io.out(engine_heading);
         try io.out(engine_usage);
         return true;
+    }
+    if (builtin.os.tag == .macos) {
+        if (eql(first, "flint")) {
+            try @import("weights").flint_cli.run(init, args, "nano flint");
+            return true;
+        }
+        if (std.meta.stringToEnum(SpeechCommand, first)) |command| {
+            const speech = @import("parakeet_cli");
+            var rest: std.ArrayList([]const u8) = .empty;
+            const a = init.arena.allocator();
+            while (args.next()) |arg| try rest.append(a, arg);
+            switch (command) {
+                .transcribe => try speech.transcribe(init, rest.items),
+                .convert => try speech.convert(init, rest.items),
+                .parakeet => try speech.compatibility(init, rest.items),
+            }
+            return true;
+        }
     }
     if (eql(first, "--version") or eql(first, "-V") or eql(first, "version")) {
         try io.out("nano " ++ version ++ "\n");

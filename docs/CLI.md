@@ -1,11 +1,11 @@
 # `nano` on the command line
 
-`nano` reads a checkpoint folder and answers in text: no Python, no network, no downloads. The tokenizer, the chat template and the sampler are native (`src/mega/tokenizer.zig`, the front end's template in `src/mega/lfm3.zig`, `src/mega/sample.zig`); the commands are in `src/mega/cli.zig`. Today the only model with a front end is LFM3-1.7B (its 4-bit MLX export).
+The Mac `nano` executable runs language and vision models, transcribes speech with Parakeet, and runs Recursive Flint. For speech, use `nano transcribe [CHECKPOINT] FILE.wav`. For Flint, use `nano flint --help`. The text commands below use a native tokenizer, chat template and sampler. [Speech setup and examples](PARAKEET.md)
 
 ## Install
 
 ```sh
-zig build -Doptimize=ReleaseSafe          # Zig 0.17, Apple Silicon macOS
+zig build nano -Doptimize=ReleaseSafe     # Zig 0.17, Apple Silicon macOS
 install zig-out/bin/nano /usr/local/bin/  # or anywhere on PATH; it is one file
 export NANO_MODEL=/path/to/lfm3-1.7b-mlx-4bit
 ```

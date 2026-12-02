@@ -1,6 +1,8 @@
 const std = @import("std");
 pub const metal = @import("metal.zig");
 pub const st = @import("safetensors.zig");
+// Keep Flint's relative weights and Metal imports in the same Zig module as nano's.
+pub const flint_cli = @import("flint_cli.zig");
 
 pub const Quant = struct {
     scales: metal.Buffer,

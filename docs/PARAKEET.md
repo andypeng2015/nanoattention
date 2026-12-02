@@ -1,6 +1,6 @@
 # Parakeet: speech to text
 
-`parakeet` runs NVIDIA's [parakeet-unified-en-0.6b](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) (a 24-layer FastConformer encoder with an RNN-T head, 618 M parameters, English, cased and punctuated) on Apple Silicon: features and decoding on the host, the whole encoder in Metal. It is a third engine beside `flint` and `nano`, sharing the Metal bridge (`src/metal.m`, unchanged) and the weight store (`src/weights.zig`); other packages link it as the `parakeet` module.
+`nano transcribe` runs NVIDIA's 618M-parameter Parakeet Unified English model on Apple Silicon and returns punctuated, cased text. Its 24-layer FastConformer encoder runs on Metal. Feature extraction and greedy RNN-T decoding run on the CPU. The Mac CLI links this engine alongside the language engines and shares their Metal bridge and weight store. Zig packages can also import it as the `parakeet` module. [NVIDIA model card](https://huggingface.co/nvidia/parakeet-unified-en-0.6b)
 
 | file | role |
 | --- | --- |
@@ -17,6 +17,16 @@
 [Watch the 7-second promo](media/parakeet/parakeet-speed.mp4) or [inspect the test clips, transcripts and timings](media/parakeet/README.md).
 
 ## Use
+
+The Mac release includes speech in the `nano` executable. Convert the model once and reuse it for subsequent clips.
+
+```sh
+./nano convert parakeet-unified-en-0.6b-Q8_0.gguf checkpoint/
+./nano transcribe clip.wav
+./nano parakeet inspect checkpoint/
+```
+
+For a different checkpoint, run `./nano transcribe /path/to/checkpoint clip.wav` or set `NANO_PARAKEET_MODEL`. To build the standalone speech tool from source:
 
 ```sh
 zig build parakeet -Doptimize=ReleaseFast        # needs no Lean: none of the generated bindings are used
