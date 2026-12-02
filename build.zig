@@ -73,6 +73,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    // The Metal bridge (src/metal.m) is compiled into this one module, which
+    // every engine below imports: a program that links two of them (an app
+    // with both the `parakeet` and the `nano` module) gets it once.
+    addMetalSdk(b, shared, sdk);
     const nano_lib_module = b.createModule(.{
         .root_source_file = b.path("src/mega/c_api.zig"),
         .target = target,
@@ -80,7 +84,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
-    addMetalSdk(b, nano_lib_module, sdk);
     const nano_lib = b.addLibrary(.{ .linkage = .static, .name = "nano", .root_module = nano_lib_module });
     nano_lib.step.dependOn(&proofs.step);
     b.installArtifact(nano_lib);
@@ -93,7 +96,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
-    addMetalSdk(b, nano_module, sdk);
 
     if (target.result.os.tag == .ios) {
         if (target.result.abi == .simulator) {
@@ -107,7 +109,7 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
-    // The imported speech commands use nano's existing Metal bridge.
+    // The imported speech commands use the same bridge, through `weights`.
     const parakeet_cli = b.createModule(.{
         .root_source_file = b.path("src/parakeet/main.zig"),
         .target = target,
@@ -169,7 +171,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
-    addMetalSdk(b, parakeet_module, sdk);
     parakeet_module.linkFramework("Accelerate", .{});
     // The same engine as a module for other packages: `b.dependency("nanoattention", ...)
     // .module("parakeet")` is src/parakeet/asr.zig with the bridge compiled in.
@@ -180,8 +181,20 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
-    addMetalSdk(b, parakeet_lib, sdk);
     parakeet_lib.linkFramework("Accelerate", .{});
+    // And the language engine: `.module("nano")` is src/mega/api.zig, a
+    // checkpoint folder in and a reply out. It needs none of the proofs'
+    // tools to build: what they check is already in the tree.
+    const nano_api = b.addModule("nano", .{
+        .root_source_file = b.path("src/mega/api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "weights", .module = shared }},
+    });
+    // Its own tests only: the engine's, in the files it imports, are test-mega's.
+    const api_tests = b.addTest(.{ .root_module = nano_api, .filters = &.{"api.test."} });
+    b.step("test-api", "Run the app-facing language API's tests (NANO_TEST_MODEL=CHECKPOINT for a real one)").dependOn(&b.addRunArtifact(api_tests).step);
     const parakeet = b.addExecutable(.{ .name = "parakeet", .root_module = parakeet_module });
     b.installArtifact(parakeet);
     b.step("parakeet", "Build only zig-out/bin/parakeet").dependOn(&b.addInstallArtifact(parakeet, .{}).step);
