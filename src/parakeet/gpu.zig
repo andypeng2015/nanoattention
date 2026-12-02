@@ -42,10 +42,15 @@ pub const flag_add: u32 = 4;
 pub const flag_relu: u32 = 8;
 pub const flag_scale: u32 = 16;
 
-/// The linear kernel's tile: rows and outputs per threadgroup, and its threads.
+/// Dense linear tile dimensions. All linear kernels launch 128 threads.
 pub const tile_rows = 32;
 pub const tile_outputs = 64;
 pub const tile_threads = 128;
+
+/// Number of 8-row by 32-output register tiles for an affine Q8 projection.
+pub fn q8Tiles(rows: u32, outputs: u32) usize {
+    return @as(usize, (rows + 7) / 8) * (outputs / 32);
+}
 
 fn failure() error{MetalFailure} {
     std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});

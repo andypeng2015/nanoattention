@@ -10,7 +10,9 @@ const std = @import("std");
 const Config = @import("config.zig").Config;
 
 const n_fft = 512;
-const bins = n_fft / 2 + 1;
+const half_fft = n_fft / 2;
+const bins = half_fft + 1;
+const HalfIndex = std.math.IntFittingRange(0, half_fft - 1);
 
 pub const Frontend = struct {
     gpa: std.mem.Allocator,
@@ -23,8 +25,9 @@ pub const Frontend = struct {
     /// filter is not zero: a triangle covers a few of the 257.
     filters: []f64,
     spans: [][2]u16,
-    cos_table: [n_fft / 2]f64,
-    sin_table: [n_fft / 2]f64,
+    /// Stage with half-length h uses contiguous twiddles [h, 2*h).
+    cos_table: [n_fft]f64,
+    sin_table: [n_fft]f64,
 
     pub fn init(gpa: std.mem.Allocator, c: *const Config) !Frontend {
         var f: Frontend = .{
@@ -41,10 +44,14 @@ pub const Frontend = struct {
         const win = c.win_length;
         const lead = (n_fft - win) / 2;
         for (0..win) |i| f.window[lead + i] = 0.5 - 0.5 * @cos(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(win - 1)));
-        for (0..n_fft / 2) |i| {
-            const angle = -2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / n_fft;
-            f.cos_table[i] = @cos(angle);
-            f.sin_table[i] = @sin(angle);
+        var half: usize = 1;
+        while (half < n_fft) : (half *= 2) {
+            const step = n_fft / (2 * half);
+            for (0..half) |i| {
+                const angle = -2.0 * std.math.pi * @as(f64, @floatFromInt(i * step)) / n_fft;
+                f.cos_table[half + i] = @cos(angle);
+                f.sin_table[half + i] = @sin(angle);
+            }
         }
         slaney(f.filters, c.mels, @floatFromInt(c.sample_rate), c.f_min, c.f_max);
         for (f.spans, 0..) |*span, m| {
@@ -83,17 +90,9 @@ pub const Frontend = struct {
         @memset(padded[n_fft / 2 + pcm.len ..], 0);
         for (pcm, 0..) |s, i| padded[n_fft / 2 + i] = @as(f64, s) - (if (i == 0) 0 else f.pre_emphasis * @as(f64, pcm[i - 1]));
 
-        var re: [n_fft]f64 = undefined;
-        var im: [n_fft]f64 = undefined;
         var power: [bins]f64 = undefined;
         for (0..count) |t| {
-            for (0..n_fft) |i| {
-                re[i] = padded[t * f.hop + i] * f.window[i];
-                im[i] = 0;
-            }
-            f.fft(&re, &im);
-            // As float32, where NeMo holds the power spectrum.
-            for (0..bins) |k| power[k] = @as(f32, @floatCast(re[k] * re[k] + im[k] * im[k]));
+            f.powerSpectrum(padded[t * f.hop ..][0..n_fft], &power);
             for (0..f.mels) |m| {
                 var sum: f64 = 0;
                 const span = f.spans[m];
@@ -102,41 +101,77 @@ pub const Frontend = struct {
             }
         }
         // Per mel bin over the clip: zero mean, unit (unbiased) deviation.
-        for (0..f.mels) |m| {
-            var mean: f64 = 0;
-            for (0..count) |t| mean += out[t * f.mels + m];
-            mean /= @floatFromInt(count);
-            var sq: f64 = 0;
-            for (0..count) |t| {
-                const d = out[t * f.mels + m] - mean;
-                sq += d * d;
+        const stats = try gpa.alloc(f64, 2 * f.mels);
+        defer gpa.free(stats);
+        @memset(stats, 0);
+        const means = stats[0..f.mels];
+        const deviations = stats[f.mels..];
+        // Accumulate each bin in time order, scanning consecutive samples.
+        for (0..count) |t| {
+            for (means, out[t * f.mels ..][0..f.mels]) |*mean, value| mean.* += value;
+        }
+        for (means) |*mean| mean.* /= @floatFromInt(count);
+        for (0..count) |t| {
+            for (deviations, means, out[t * f.mels ..][0..f.mels]) |*sq, mean, value| {
+                const delta = value - mean;
+                sq.* += delta * delta;
             }
-            const dev = @sqrt(sq / @as(f64, @floatFromInt(count - 1))) + 1e-5;
-            for (0..count) |t| out[t * f.mels + m] = @floatCast((out[t * f.mels + m] - mean) / dev);
+        }
+        for (deviations) |*sq| sq.* = @sqrt(sq.* / @as(f64, @floatFromInt(count - 1))) + 1e-5;
+        for (0..count) |t| {
+            for (deviations, means, out[t * f.mels ..][0..f.mels]) |dev, mean, *value| {
+                value.* = @floatCast((value.* - mean) / dev);
+            }
         }
         return out;
     }
 
-    /// In-place radix-2 FFT of n_fft complex values.
-    fn fft(f: *const Frontend, re: *[n_fft]f64, im: *[n_fft]f64) void {
-        var j: usize = 0;
-        for (1..n_fft) |i| {
-            var bit: usize = n_fft >> 1;
-            while (j & bit != 0) : (bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j) {
-                std.mem.swap(f64, &re[i], &re[j]);
-                std.mem.swap(f64, &im[i], &im[j]);
-            }
+    /// Pack the even/odd samples into one half-size complex FFT. Its mirrored
+    /// bins recover the two real transforms; the last radix-2 step gives the
+    /// full real spectrum. NeMo rounds power to float32 before mel filtering.
+    fn powerSpectrum(f: *const Frontend, frame: *const [n_fft]f64, power: *[bins]f64) void {
+        var re: [half_fft]f64 = undefined;
+        var im: [half_fft]f64 = undefined;
+        for (0..half_fft) |i| {
+            const j: usize = @bitReverse(@as(HalfIndex, @intCast(i)));
+            re[j] = frame[2 * i] * f.window[2 * i];
+            im[j] = frame[2 * i + 1] * f.window[2 * i + 1];
         }
-        var len: usize = 2;
-        while (len <= n_fft) : (len <<= 1) {
-            const step = n_fft / len;
+        f.fftButterflies(&re, &im);
+        // Split even and odd transforms, then finish one radix-2 stage.
+        const dc = re[0] + im[0];
+        const nyquist = re[0] - im[0];
+        power[0] = @as(f32, @floatCast(dc * dc));
+        power[half_fft] = @as(f32, @floatCast(nyquist * nyquist));
+        const mid = half_fft / 2;
+        power[mid] = @as(f32, @floatCast(re[mid] * re[mid] + im[mid] * im[mid]));
+        for (1..mid) |k| {
+            const mirror = half_fft - k;
+            const even_re = (re[k] + re[mirror]) * 0.5;
+            const even_im = (im[k] - im[mirror]) * 0.5;
+            const odd_re = (im[k] + im[mirror]) * 0.5;
+            const odd_im = (re[mirror] - re[k]) * 0.5;
+            const wr = f.cos_table[half_fft + k];
+            const wi = f.sin_table[half_fft + k];
+            const tr = odd_re * wr - odd_im * wi;
+            const ti = odd_im * wr + odd_re * wi;
+            const low_re = even_re + tr;
+            const low_im = even_im + ti;
+            const high_re = even_re - tr;
+            const high_im = even_im - ti;
+            power[k] = @as(f32, @floatCast(low_re * low_re + low_im * low_im));
+            power[mirror] = @as(f32, @floatCast(high_re * high_re + high_im * high_im));
+        }
+    }
+
+    fn fftButterflies(f: *const Frontend, re: *[half_fft]f64, im: *[half_fft]f64) void {
+        inline for (1..@bitSizeOf(HalfIndex) + 1) |level| {
+            const len = 1 << level;
             var start: usize = 0;
-            while (start < n_fft) : (start += len) {
+            while (start < half_fft) : (start += len) {
                 for (0..len / 2) |k| {
-                    const wr = f.cos_table[k * step];
-                    const wi = f.sin_table[k * step];
+                    const wr = f.cos_table[len / 2 + k];
+                    const wi = f.sin_table[len / 2 + k];
                     const a = start + k;
                     const b = a + len / 2;
                     const tr = re[b] * wr - im[b] * wi;
@@ -192,24 +227,28 @@ fn testFrontend() !struct { Frontend, Config } {
     return .{ try Frontend.init(testing.allocator, &c), c };
 }
 
-test "the FFT finds a tone in its bin, and Parseval holds" {
+test "real FFT power includes mirrored tones, DC and Nyquist" {
     var pair = try testFrontend();
     defer pair[1].deinit();
     defer pair[0].deinit();
-    var re: [n_fft]f64 = undefined;
-    var im: [n_fft]f64 = @splat(0);
-    var energy: f64 = 0;
-    for (&re, 0..) |*v, i| {
-        v.* = @cos(2.0 * std.math.pi * 37.0 * @as(f64, @floatFromInt(i)) / n_fft) + 0.25;
-        energy += v.* * v.*;
+    pair[0].window = @splat(1);
+    var frame: [n_fft]f64 = undefined;
+    for (&frame, 0..) |*value, i| {
+        const phase = 2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / n_fft;
+        const sign: f64 = if (i % 2 == 0) 1 else -1;
+        value.* = 0.25 + 0.125 * sign + @cos(37 * phase) + 0.5 * @sin(219 * phase) + @sin(128 * phase);
     }
-    pair[0].fft(&re, &im);
-    try testing.expectApproxEqAbs(@as(f64, n_fft / 2), re[37], 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 0.25 * n_fft), re[0], 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 0), re[36], 1e-9);
-    var spectrum: f64 = 0;
-    for (re, im) |a, b| spectrum += a * a + b * b;
-    try testing.expectApproxEqRel(energy, spectrum / n_fft, 1e-12);
+    var power: [bins]f64 = undefined;
+    pair[0].powerSpectrum(&frame, &power);
+    for (power, 0..) |value, k| {
+        const expected: f64 = switch (k) {
+            0, 219 => 128 * 128,
+            37, 128 => 256 * 256,
+            256 => 64 * 64,
+            else => 0,
+        };
+        try testing.expectApproxEqAbs(expected, value, 1e-10);
+    }
 }
 
 test "Slaney filters: unit area triangles that tile the band" {

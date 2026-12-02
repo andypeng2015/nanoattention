@@ -15,6 +15,83 @@ const std = @import("std");
 const Config = @import("config.zig").Config;
 const host = @import("host.zig");
 
+// Accelerate's LP64 CBLAS ABI uses 32-bit matrix dimensions.
+const BlasOrder = enum(c_int) { row_major = 101 };
+const BlasTranspose = enum(c_int) { no_transpose = 111 };
+extern fn cblas_sgemm(
+    order: BlasOrder,
+    transpose_a: BlasTranspose,
+    transpose_b: BlasTranspose,
+    m: c_int,
+    n: c_int,
+    k: c_int,
+    alpha: f32,
+    a: [*]const f32,
+    lda: c_int,
+    b: [*]const f32,
+    ldb: c_int,
+    beta: f32,
+    c: [*]f32,
+    ldc: c_int,
+) void;
+
+/// Store the joint matrices in input-major order once so projections can use
+/// contiguous right-hand sides, even for a short run of frames.
+fn transposeWeight(gpa: std.mem.Allocator, weight: *[]f32, inputs: usize) !void {
+    const src = weight.*;
+    const outputs = src.len / inputs;
+    const transposed = try gpa.alloc(f32, src.len);
+    for (0..outputs) |o| {
+        for (0..inputs) |i| transposed[i * outputs + o] = src[o * inputs + i];
+    }
+    gpa.free(src);
+    weight.* = transposed;
+}
+
+fn project(weight: []const f32, bias: []const f32, input: []const f32, output: []f32, rows: usize) void {
+    if (rows == 0) return;
+    const cols: c_int = @intCast(bias.len);
+    const inner: c_int = @intCast(weight.len / bias.len);
+    cblas_sgemm(.row_major, .no_transpose, .no_transpose, @intCast(rows), cols, inner, 1, input.ptr, inner, weight.ptr, cols, 0, output.ptr, cols);
+    for (0..rows) |row| {
+        for (output[row * bias.len ..][0..bias.len], bias) |*o, b| o.* += b;
+    }
+}
+
+extern fn vvexpf(dst: [*]f32, src: [*]const f32, count: *const c_int) void;
+extern fn vvtanhf(dst: [*]f32, src: [*]const f32, count: *const c_int) void;
+
+/// Apply one predictor layer's input, forget, candidate and output gates.
+/// The recurrent projection is disposable after this step, so it doubles
+/// as scratch for Accelerate's vector math.
+fn updateLstm(
+    input: []const f32,
+    recur: []f32,
+    cell: []const f32,
+    next_cell: []f32,
+    next_hidden: []f32,
+) void {
+    const h = cell.len;
+    const width: c_int = @intCast(h);
+    const two_gates: c_int = @intCast(2 * h);
+    for (recur[0 .. 2 * h], input[0 .. 2 * h]) |*r, x| r.* = -(x + r.*);
+    for (recur[2 * h .. 3 * h], input[2 * h .. 3 * h]) |*r, x| r.* = x + r.*;
+    for (recur[3 * h ..], input[3 * h ..]) |*r, x| r.* = -(x + r.*);
+    vvexpf(recur.ptr, recur.ptr, &two_gates);
+    vvtanhf(recur.ptr + 2 * h, recur.ptr + 2 * h, &width);
+    vvexpf(recur.ptr + 3 * h, recur.ptr + 3 * h, &width);
+    for (0..h) |i| {
+        const in = 1 / (1 + recur[i]);
+        const forget = 1 / (1 + recur[h + i]);
+        next_cell[i] = forget * cell[i] + in * recur[2 * h + i];
+    }
+    vvtanhf(next_hidden.ptr, next_cell.ptr, &width);
+    for (0..h) |i| {
+        const out = 1 / (1 + recur[3 * h + i]);
+        next_hidden[i] *= out;
+    }
+}
+
 pub const max_symbols = 10;
 const max_layers = 4;
 
@@ -78,6 +155,8 @@ pub const Decoder = struct {
         d.pred_b = try host.tensor(gpa, store, "joint.pred.bias", &.{J});
         d.out_w = try host.tensor(gpa, store, "joint.out.weight", &.{ V, J });
         d.out_b = try host.tensor(gpa, store, "joint.out.bias", &.{V});
+        try transposeWeight(gpa, &d.enc_w, c.d_model);
+        try transposeWeight(gpa, &d.out_w, J);
         return d;
     }
 
@@ -106,7 +185,7 @@ pub const Decoder = struct {
         const tok = token orelse return d.bias[0];
         const row = d.first[tok * 4 * H ..][0 .. 4 * H];
         if (!d.seen[tok]) {
-            host.matvec(d.wx[0], d.bias[0], d.embed[tok * H ..][0..H], row);
+            d.pool.apply(d.wx[0], d.bias[0], d.embed[tok * H ..][0..H], row);
             d.seen[tok] = true;
         }
         return row;
@@ -131,7 +210,7 @@ pub const Decoder = struct {
 
         // The encoder's side of the joint, for every frame at once.
         const frames = try a.alloc(f32, T * J);
-        host.linear(d.enc_w, d.enc_b, enc, frames, T, d.c.d_model, J);
+        project(d.enc_w, d.enc_b, enc, frames, T);
 
         var state: State = undefined;
         var next: State = undefined;
@@ -146,8 +225,9 @@ pub const Decoder = struct {
         const gates = try a.alloc(f32, 4 * H);
         const recur = try a.alloc(f32, 4 * H);
         const pred = try a.alloc(f32, J);
-        const hidden = try a.alloc(f32, J);
-        const logits = try a.alloc(f32, V);
+        const block = 8;
+        const hidden = try a.alloc(f32, block * J);
+        const logits_batch = try a.alloc(f32, block * V);
 
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(gpa);
@@ -170,30 +250,34 @@ pub const Decoder = struct {
                         break :blk gates;
                     };
                     d.pool.apply(d.wh[l], null, state.h[l], recur);
-                    for (0..H) |i| {
-                        const in = host.sigmoid(from_input[i] + recur[i]);
-                        const forget = host.sigmoid(from_input[H + i] + recur[H + i]);
-                        const cell = std.math.tanh(from_input[2 * H + i] + recur[2 * H + i]);
-                        const outg = host.sigmoid(from_input[3 * H + i] + recur[3 * H + i]);
-                        next.c[l][i] = forget * state.c[l][i] + in * cell;
-                        next.h[l][i] = outg * std.math.tanh(next.c[l][i]);
-                    }
+                    updateLstm(from_input, recur, state.c[l], next.c[l], next.h[l]);
                     input = next.h[l];
                 }
-                host.matvec(d.pred_w, d.pred_b, input, pred);
+                d.pool.apply(d.pred_w, d.pred_b, input, pred);
                 stale = false;
             }
-            for (hidden, frames[t * J ..][0..J], pred) |*o, f, g| o.* = @max(0, f + g);
-            d.pool.apply(d.out_w, d.out_b, hidden, logits);
-            var best: u32 = 0;
-            for (logits, 0..) |v, i| if (v > logits[best]) {
-                best = @intCast(i);
-            };
-            if (best == d.c.blank) {
+            // A blank advances time without changing the predictor. Score
+            // the next few frames together, consuming leading blanks only.
+            // Any rows after the first emission must be recomputed using
+            // its new predictor, including when the per-frame limit fires.
+            const rows = @min(T - t, block);
+            for (0..rows) |i| {
+                const row = hidden[i * J ..][0..J];
+                for (row, frames[(t + i) * J ..][0..J], pred) |*o, f, g| o.* = @max(0, f + g);
+            }
+            project(d.out_w, d.out_b, hidden, logits_batch, rows);
+            var best = d.c.blank;
+            for (0..rows) |i| {
+                const logits = logits_batch[i * V ..][0..V];
+                best = 0;
+                for (logits, 0..) |value, idx| if (value > logits[best]) {
+                    best = @intCast(idx);
+                };
+                if (best != d.c.blank) break;
                 t += 1;
                 emitted = 0;
-                continue;
             }
+            if (best == d.c.blank) continue;
             try out.append(gpa, best);
             last = best;
             std.mem.swap(State, &state, &next);
@@ -247,4 +331,53 @@ test "pieces join into words; the unknown piece and stray spaces go" {
     const empty = try detokenize(gpa, &vocab, 0, &.{ 0, 3 });
     defer gpa.free(empty);
     try std.testing.expectEqualStrings("", empty);
+}
+
+test "blank lookahead preserves partial blocks and the per-frame emission cap" {
+    // A frame above 1 always emits token 0 (up to the cap); other frames
+    // select blank. Two emissions separated by blanks straddle a block.
+    var c: Config = undefined;
+    c.pred_hidden = 1;
+    c.joint_hidden = 1;
+    c.pred_layers = 1;
+    c.vocab_size = 2;
+    c.blank = 1;
+    c.d_model = 1;
+    var zero = [_]f32{0};
+    var one = [_]f32{1};
+    var pair = [_]f32{ 0, 0 };
+    var gates: [4]f32 = @splat(0);
+    var first: [8]f32 = @splat(0);
+    var seen = [_]bool{ false, false };
+    var joint = [_]f32{ 1, 0 };
+    var bias = [_]f32{ 0, 1 };
+    var d: Decoder = .{
+        .gpa = std.testing.allocator,
+        .c = &c,
+        .embed = &pair,
+        .first = &first,
+        .seen = &seen,
+        .enc_w = &one,
+        .enc_b = &zero,
+        .pred_w = &zero,
+        .pred_b = &zero,
+        .out_w = &joint,
+        .out_b = &bias,
+        .pool = .{ .io = std.testing.io },
+    };
+    d.wx[0] = &gates;
+    d.wh[0] = &gates;
+    d.bias[0] = &gates;
+    const input = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 2 };
+    const cases = [_]struct { frames: usize, emitted: usize }{
+        .{ .frames = 0, .emitted = 0 },                       .{ .frames = 1, .emitted = 0 },
+        .{ .frames = 8, .emitted = max_symbols },             .{ .frames = 9, .emitted = max_symbols },
+        .{ .frames = input.len, .emitted = 2 * max_symbols },
+    };
+    for (cases) |case| {
+        const ids = try d.decode(std.testing.allocator, input[0..case.frames], case.frames);
+        defer std.testing.allocator.free(ids);
+        try std.testing.expectEqual(case.emitted, ids.len);
+        for (ids) |id| try std.testing.expectEqual(@as(u32, 0), id);
+    }
 }

@@ -14,6 +14,8 @@
 | `src/parakeet/kernel_tests.zig` | headless Metal tests of every kernel against CPU code |
 | `src/parakeet/main.zig` | the `parakeet` CLI |
 
+[Watch the 7-second promo](media/parakeet/parakeet-speed.mp4) or [inspect the test clips, transcripts and timings](media/parakeet/README.md).
+
 ## Use
 
 ```sh
@@ -52,17 +54,17 @@ A directory: `config.json` (`model_type` `parakeet`, the encoder, predictor, joi
 2. **Encoder (Metal).** One command buffer per utterance, one launch per operation, a barrier between launches (the bridge's).
    - *Subsampling:* three stride-2 stages of 256 channels. The first two (conv 3x3, relu, depthwise 3x3) are one launch, so the largest image of the model is never stored; then pointwise, depthwise, pointwise, a channel-major flatten, and the projection to 1,024 scaled by 32. 80 ms a frame.
    - *Each of the 24 blocks:* LayerNorm; feed-forward (two linears, silu) at half weight; relative-position attention; the conv module (pointwise, GLU, depthwise 9 with the batch norm folded at load, silu, pointwise); feed-forward; LayerNorm. 23 launches a block. Bias, activation, scale and the residual add ride in the linear kernel's store.
-3. **RNN-T (host, float32).** Embedding and two LSTM layers of 640, the joint, greedy decoding with at most 10 symbols a frame. Weights are dequantized once at load. A launch per symbol would cost more than the arithmetic, so the products run on the CPU: four rows at a time as fused multiply-add chains, shared out over three worker threads that spin while an utterance decodes and sleep otherwise (`host.Pool`). The first layer's product with a token's embedding depends only on the token and is kept per token.
+3. **RNN-T (host, float32).** The predictor uses a token embedding and two 640-unit LSTM layers. The CPU thread pool shares the predictor projections, caches the first layer's input projection per token and uses Accelerate for the LSTM gates. The joint network projects all encoder frames in one matrix multiply. It scores up to eight frames with the current predictor, skips leading blanks and recomputes from the first emitted token. This preserves greedy decoding and its ten-symbol limit per frame.
 
-`pk_linear_q8` / `pk_linear_f16` / `pk_linear_f32`: a threadgroup of 128 computes a tile of 32 rows by 64 outputs on the matrix units. Per block of 32 inputs (exactly one affine group) the group stages the tile's 64 x 32 weights as float32 in threadgroup memory, each thread 16 of them; each SIMD group then accumulates its 32 x 16 outputs from the activations, read straight from the arena, in four 8 x 8 x 8 steps.
+Each `pk_linear_q8` threadgroup computes eight frame rows by 32 outputs. Its four SIMD groups each own one 8×8 result. A lane reads two byte codes, dequantizes directly into the float32 matrix fragment, and reuses the scales and biases across 32 input columns. Dense f16 and f32 projections stage their weights in threadgroup memory and use a 32-row by 64-output tile.
 
 Attention is three matrix products per head on the same units, both operands read from the arena: content dots `(Q + u) K'` and position dots `(Q + v) PP'` in 32 x 32 tiles (the keys' side loaded transposed), one pass per score row that adds the shifted position term and takes the softmax in place, then the mix `A V`. A first version computed one score per thread; at 35 s of audio it took 86 of 234 ms and this takes about 10.
 
-Arena arrays are padded to whole 32-row tiles. Rows past the utterance are zeros where a tiled kernel reads them and weigh nothing in the softmax.
+Arena arrays are padded to whole 32-row tiles. The encoder keeps the relative-position sinusoids for the longest utterance seen in its arena and takes a centered slice for shorter inputs. The softmax only counts valid frames.
 
 ## Correctness, as checked
 
-- `zig build test-parakeet`: the front end (FFT against a tone and Parseval, filter shape, normalisation), config refusal, the conversion's names and shapes, detokenisation, and every kernel against CPU code on random data with partly filled tiles (`kernel_tests.zig`).
+- `zig build test-parakeet` checks the frontend (FFT power for tones, DC and Nyquist, filter shape and normalisation), config validation, conversion names and shapes, detokenisation, and greedy decoding across blank runs and the per-frame symbol limit. Metal kernels are compared against CPU code on random data with partly filled tiles (`kernel_tests.zig`).
 - `--compare` on the real checkpoint: the Metal encoder's output (mel features in, encoder frames out) against `reference.zig`'s, which is written from the model's definition and shares no code with the kernels. Largest absolute difference 3.6e-6 (11 s clip) and 4.5e-6 (35 s clip) on values up to 2.9, with identical tokens.
 - transcribe.cpp (the engine this model's GGUF is published for, built at commit `762cd9f9df`) gives the same text as this engine on `jfk.wav`, `dots.wav` and a 5.8 s synthesized sentence, character for character.
 - Transcripts, Metal path, converted Q8_0 checkpoint: transcribe.cpp's `samples/jfk.wav` gives "And so, my fellow Americans, ask not what your country can do for you. Ask what you can do for your country." (its own test accepts this model's output within three edits of the comma form); `dots.wav`, `fleurs-en.wav` and `product-names.wav` read correctly by ear and eye. No word-error-rate run has been made.
@@ -72,7 +74,11 @@ There are no golden tensors from NeMo here: the upstream `.nemo` (2.5 GB, PyTorc
 
 ## Speed
 
-Apple M4 Pro (10 performance cores, 20-core GPU, 48 GB), `-Doptimize=ReleaseFast`, milliseconds for one utterance, warm.
+On an M3 Ultra, the optimized engine transcribed the 11.00-second JFK clip in **36.17 ms**, down from 52.59 ms for the previous native build. Matched MLX took 81.49 ms with the same audio, Q8_0 weights and FP32 activations. Each time is the median of 24 warm PCM-to-text runs. [Results for all three clips, stage timings and reproduction instructions](../benchmarks/parakeet/README.md)
+
+### Earlier M4 Pro measurements
+
+These measurements used the engine before the M3 Ultra optimizations. The M4 Pro had 10 performance cores, a 20-core GPU and 48 GB of memory. Times are milliseconds per warm utterance with `-Doptimize=ReleaseFast`.
 
 | clip | audio | front end | encoder (Metal) | decode | total | x real time |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -109,6 +115,6 @@ Loading maps the checkpoint in 40 to 140 ms; the first utterance of a process al
 - One model: the RNN-T head with full attention. TDT heads (parakeet-tdt v2 and v3), limited-context attention and streaming are refused at load.
 - One utterance at a time, at most 1,536 encoder frames (123 s): the attention's score arrays grow with the square of the frames. Longer audio has to be cut by the caller.
 - No vocabulary biasing, timestamps or confidences are returned, though the decoder has what they need.
-- About three quarters of the encoder's time is the 8-bit linear kernel, which is one tile shape with no tuning; projections sharing an input (q, k, v) are separate launches.
+- The Q8 projections use a fixed tile shape. Projections sharing an input (q, k, v) still use separate launches.
 - No knobs and no fusion: launches run serially behind barriers.
 - Lean certificates do not cover these kernels.

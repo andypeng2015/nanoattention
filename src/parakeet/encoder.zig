@@ -103,6 +103,9 @@ pub const Encoder = struct {
     sub: Subsample,
     arena: ?metal.Buffer = null,
     arena_words: usize = 0,
+    /// Relative offsets depend only on frame distance. The arena begins with
+    /// the table for the longest utterance seen by this allocation.
+    position_frames: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator, ctx: metal.Context, store: *const weights.Store, c: *const Config) !Encoder {
         if (store.shards.items.len != 1) return error.UnsupportedCheckpointLayout;
@@ -197,8 +200,12 @@ pub const Encoder = struct {
         const px2 = t2 * f2;
         const px3 = rows * f3;
 
-        // The arena's arrays, in words.
-        var at: usize = 0;
+        // A shorter utterance takes a centered slice of the same sinusoids.
+        // Permit a tiled read past the last valid row even for an unaligned slice.
+        const position_frames = @max(rows, e.position_frames);
+        const position_words = @as(usize, 2 * position_frames - 1 + gpu.tile_rows - 1) * d;
+        const PE = @as(usize, position_frames - rows) * d;
+        var at: usize = position_words;
         const X = take(&at, Tp * d);
         const Hn = take(&at, Tp * d);
         const MID = take(&at, Tp * ff);
@@ -209,7 +216,6 @@ pub const Encoder = struct {
         const WIDE = take(&at, Tp * 2 * d);
         const G = take(&at, Tp * d);
         const CO = take(&at, Tp * d);
-        const PE = take(&at, Pp * d);
         const PP = take(&at, Pp * d);
         const QU = take(&at, Tp * d);
         const QV = take(&at, Tp * d);
@@ -225,6 +231,7 @@ pub const Encoder = struct {
         if (e.arena == null or e.arena_words < at) {
             if (e.arena) |a| a.deinit();
             e.arena = null;
+            e.position_frames = 0;
             e.arena = try e.ctx.alloc(at);
             e.arena_words = at;
         }
@@ -239,10 +246,13 @@ pub const Encoder = struct {
         // kernels: finite, so what they multiply into is ignorable.
         for ([_]usize{ X, Q, Kk, V, MIX }) |array| @memset(mem[array + T * d ..][0 .. (Tp - T) * d], 0);
         @memset(mem[PP + @as(usize, P) * d ..][0 .. @as(usize, Pp - P) * d], 0);
-        const pe = try reference.positions(gpa, T, d);
-        defer gpa.free(pe);
-        @memcpy(mem[PE..][0..pe.len], pe);
-        @memset(mem[PE + pe.len ..][0 .. Pp * d - pe.len], 0);
+        if (position_frames != e.position_frames) {
+            const pe = try reference.positions(gpa, position_frames, d);
+            defer gpa.free(pe);
+            @memcpy(mem[0..pe.len], pe);
+            @memset(mem[pe.len..position_words], 0);
+            e.position_frames = position_frames;
+        }
 
         const s: Schedule = .{ .e = e, .arena = arena, .rows = rows };
         const u = &e.sub;
@@ -356,7 +366,7 @@ const Schedule = struct {
     /// y = W x over `rows` rows, with the bias the weight has, `flags`
     /// (silu, residual add) and the residual's scale.
     fn linear(s: Schedule, l: Lin, x: usize, y: usize, rows: u32, flags: u32, scale: f32) !void {
-        const tiles = @as(usize, pad(rows) / gpu.tile_rows) * (l.m / gpu.tile_outputs);
+        const tiles = if (l.kind == .q8) gpu.q8Tiles(rows, l.m) else @as(usize, pad(rows) / gpu.tile_rows) * (l.m / gpu.tile_outputs);
         try s.launch(l.kernel(), &.{ s.e.wbuf, s.arena }, .{
             .w = l.w,
             .s = l.s,

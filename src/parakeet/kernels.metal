@@ -53,10 +53,9 @@ kernel void pk_probe(device float *arena [[buffer(0)]], constant PK &p [[buffer(
 // One threadgroup of 128 (four SIMD groups) computes a tile of 32 rows by 64
 // outputs with the matrix units. Per block of 32 inputs the group stages the
 // tile's 64 x 32 weights as float32 in threadgroup memory (each thread 16 of
-// them: affine codes dequantized as scale * code + bias, or halves widened);
+// them: halves widened or float32 elements copied).
 // each SIMD group then accumulates its 32 x 16 outputs from x, read straight
-// from the arena, in 8 x 8 x 8 steps. A block is exactly one affine group, so
-// a thread reads one scale and one bias per block.
+// from the arena, in 8 x 8 x 8 steps.
 constant uint PK_K = 32;
 constant uint PK_LD = PK_K + 8;     // staged tile's row pitch
 constant uint PK_N = 64;
@@ -75,14 +74,7 @@ inline void pk_linear_tile(const device uchar *wbuf, device float *arena, consta
     const ulong orow = ulong(c0 + to);
     for (uint k = 0; k < p.n; k += PK_K) {
         threadgroup float *dst = wt + to * PK_LD + tk;
-        if (DT == 0) {
-            const device uchar *codes = wbuf + p.w + orow * p.n + k + tk;
-            const ulong g = orow * (p.n / 32) + k / 32;
-            const float s = float(reinterpret_cast<const device half *>(wbuf + p.s)[g]);
-            const float b = float(reinterpret_cast<const device half *>(wbuf + p.b)[g]);
-            #pragma unroll
-            for (uint e = 0; e < 16; ++e) dst[e] = s * float(codes[e]) + b;
-        } else if (DT == 1) {
+        if (DT == 1) {
             const device half *hw = reinterpret_cast<const device half *>(wbuf + p.w) + orow * p.n + k + tk;
             #pragma unroll
             for (uint e = 0; e < 16; ++e) dst[e] = float(hw[e]);
@@ -135,9 +127,57 @@ inline void pk_linear_tile(const device uchar *wbuf, device float *arena, consta
         threadgroup float wt[PK_N * PK_LD]; \
         pk_linear_tile<DT>(wbuf, arena, p, group.x, tid, simd, lane, wt); \
     }
-PK_LINEAR(pk_linear_q8, 0)
 PK_LINEAR(pk_linear_f16, 1)
 PK_LINEAR(pk_linear_f32, 2)
+
+// Q8 projections use an 8-frame by 32-output threadgroup. Each SIMD group
+// computes one 8x8 result. A lane owns two neighboring output columns, so
+// it can dequantize the matching two weights straight into the matrix
+// fragment. Their scales and biases stay in registers for a full group of 32.
+// This avoids a threadgroup-memory round trip and both barriers per K block.
+kernel void pk_linear_q8(const device uchar *wbuf [[buffer(0)]], device float *arena [[buffer(1)]],
+                         constant PK &p [[buffer(8)]], uint3 group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint tiles = p.m / 32;
+    const uint tile_row = group.x / tiles * 8;
+    const uint tile_col = group.x % tiles * 32 + simd * 8;
+    const uint fr = ((lane / 4) & 4) + (lane / 2) % 4;
+    const uint fc = (((lane / 4) & 2) + lane % 2) * 2;
+    const uint col = tile_col + fc;
+    const device uchar *codes = wbuf + p.w + ulong(col) * p.n;
+    const uint groups_per_row = p.n / 32;
+    const device half *scales = reinterpret_cast<const device half *>(wbuf + p.s) + ulong(col) * groups_per_row;
+    const device half *biases = reinterpret_cast<const device half *>(wbuf + p.b) + ulong(col) * groups_per_row;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k = 0; k < p.n; k += 32) {
+        const uint g = k / 32;
+        const float2 scale(scales[g], scales[g + groups_per_row]);
+        const float2 bias(biases[g], biases[g + groups_per_row]);
+        #pragma unroll
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 x, w;
+            simdgroup_load(x, arena + p.x + ulong(tile_row) * p.xs + k + kk, p.xs);
+            const uint offset = k + kk + fr;
+            const float2 value = float2(codes[offset], codes[p.n + offset]) * scale + bias;
+            w.thread_elements()[0] = value.x;
+            w.thread_elements()[1] = value.y;
+            simdgroup_multiply_accumulate(acc, x, w, acc);
+        }
+    }
+    const uint row = tile_row + fr;
+    if (row >= p.rows) return;
+    const device float *output_bias = reinterpret_cast<const device float *>(wbuf + p.bias);
+    #pragma unroll
+    for (uint e = 0; e < 2; ++e) {
+        float value = acc.thread_elements()[e];
+        if (p.flags & PK_BIAS) value += output_bias[col + e];
+        if (p.flags & PK_SILU) value = pk_silu(value);
+        if (p.flags & PK_RELU) value = max(value, 0.0f);
+        device float *out = arena + p.y + ulong(row) * p.ys + col + e;
+        if (p.flags & PK_ADD) *out += p.scale * value;
+        else *out = (p.flags & PK_SCALE) ? value * p.scale : value;
+    }
+}
 
 // ---- subsampling: the mel image to frames ------------------------------------
 // Images are pixel-major: pixel (t, f) of an [T, F] image is row t * F + f,

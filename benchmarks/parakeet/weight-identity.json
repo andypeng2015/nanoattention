@@ -1,0 +1,22 @@
+{
+  "gguf_to_native": {
+    "verified": true,
+    "gguf_tensors": 961,
+    "safetensors_tensors": 1411,
+    "f32_tensors": 688,
+    "f32_elements": 1204481,
+    "q8_0_tensors": 225,
+    "q8_0_groups": 16925224,
+    "q8_0_codes": 541607168,
+    "f16_tensors": 48,
+    "f16_elements": 75497472
+  },
+  "native_to_mlx": {
+    "verified_dense_elements": 76701953,
+    "packed_matrices": 221,
+    "verified_quantized_elements": 541607168,
+    "expanded_lstm_matrices": 4,
+    "verified_loaded_tensors": 1403,
+    "training": false
+  }
+}

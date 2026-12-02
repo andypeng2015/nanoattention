@@ -158,6 +158,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
     addMetalSdk(b, parakeet_module, sdk);
+    parakeet_module.linkFramework("Accelerate", .{});
     // The same engine as a module for other packages: `b.dependency("nanoattention", ...)
     // .module("parakeet")` is src/parakeet/asr.zig with the bridge compiled in.
     const parakeet_lib = b.addModule("parakeet", .{
@@ -168,6 +169,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
     addMetalSdk(b, parakeet_lib, sdk);
+    parakeet_lib.linkFramework("Accelerate", .{});
     const parakeet = b.addExecutable(.{ .name = "parakeet", .root_module = parakeet_module });
     b.installArtifact(parakeet);
     b.step("parakeet", "Build only zig-out/bin/parakeet").dependOn(&b.addInstallArtifact(parakeet, .{}).step);

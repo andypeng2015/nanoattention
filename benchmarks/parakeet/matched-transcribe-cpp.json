@@ -1,0 +1,1028 @@
+{
+  "hardware": "Mac Studio, Apple M3 Ultra, 60 GPU cores, 256 GiB unified memory",
+  "system": "macOS-27.0-arm64-arm-64bit-Mach-O",
+  "model": "NVIDIA Parakeet Unified English 0.6B, RNNT head",
+  "source_commits": {
+    "nanoattention": "cf13d07c4c5b912f62d07e55600b6982c93e28d9",
+    "transcribe.cpp": "762cd9f9df42975a91a2690012fa12c3f34d2528"
+  },
+  "weights": {
+    "gguf_sha256": "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
+    "safetensors_sha256": "6f27fc942a6a642d3035a49e71bd7f67194e2e15b19d7168774613462ca5364e"
+  },
+  "procedure": {
+    "warmups_per_engine_per_clip": 4,
+    "trials_per_engine_per_clip": 20,
+    "timer": "API wall clock, starting with original decoded float32 PCM through padding, features, encoder and RNN-T decode to materialized text. Model load, disk reading, JSON serialization and verification excluded.",
+    "order": "For each round, alternate the clip order and engine order within each clip. Both model sessions stay loaded. Run exactly one inference at a time.",
+    "padding": "Both paths pad to at least 24,000 samples then append 6,400 zero samples. The transcribe.cpp driver supplies this native model policy.",
+    "settings": "Both paths run single utterance, full-attention Metal encoder, greedy host RNN-T decoder with four available CPU threads. Native API contract for text; transcribe.cpp timestamp output disabled, GGML result arrays read after stopping clock.",
+    "token_gate": "All 96 utterance results had matching encoder frame counts, raw token IDs and exact transcript within each clip.",
+    "hardware_controls": "No thermal lock, forced clock or machine-wide workload isolation."
+  },
+  "clips": [
+    {
+      "file": "jfk.wav",
+      "sha256": "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e",
+      "samples": 176000,
+      "pcm_f32_sha256": "ebd52851100536db02d12c49fddd010372dcdc70243562e057553d476b706ae0",
+      "padded_samples": 182400,
+      "clip": "jfk.wav",
+      "text": "And so, my fellow Americans, ask not what your country can do for you. Ask what you can do for your country.",
+      "tokens": [
+        117,
+        107,
+        961,
+        184,
+        269,
+        529,
+        62,
+        505,
+        44,
+        286,
+        961,
+        538,
+        109,
+        52,
+        11,
+        41,
+        949,
+        19,
+        341,
+        300,
+        134,
+        105,
+        75,
+        41,
+        962,
+        517,
+        965,
+        52,
+        11,
+        41,
+        134,
+        105,
+        75,
+        41,
+        949,
+        19,
+        341,
+        300,
+        962
+      ],
+      "encoder_frames": 143,
+      "mel_frames": 1140,
+      "medians_ms": {
+        "nano": 52.6269375,
+        "transcribe_cpp": 67.597625
+      },
+      "ratio_of_medians": 1.284468149034893,
+      "p25_p75_ms": {
+        "nano": [
+          52.12452125,
+          53.415000000000006
+        ],
+        "transcribe_cpp": [
+          67.062688,
+          68.52019775000001
+        ]
+      },
+      "trials_ordered": [
+        {
+          "wall_ms": 145.285584,
+          "mel_ms": 4.595834,
+          "encode_ms": 129.534375,
+          "decode_ms": 11.033375,
+          "engine": "nano",
+          "round": 0,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 185.24225,
+          "mel_ms": 1.241999984,
+          "encode_ms": 117.9400024,
+          "decode_ms": 60.25500107,
+          "engine": "transcribe_cpp",
+          "round": 0,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 71.761083,
+          "mel_ms": 1.899999976,
+          "encode_ms": 49.15000153,
+          "decode_ms": 15.02499962,
+          "engine": "transcribe_cpp",
+          "round": 1,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 52.278959,
+          "mel_ms": 4.574459,
+          "encode_ms": 38.644625000000005,
+          "decode_ms": 9.044916,
+          "engine": "nano",
+          "round": 1,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 63.524083,
+          "mel_ms": 6.089041,
+          "encode_ms": 38.846667000000004,
+          "decode_ms": 18.573125,
+          "engine": "nano",
+          "round": 2,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 85.309292,
+          "mel_ms": 1.172000051,
+          "encode_ms": 51.66500092,
+          "decode_ms": 27.05200005,
+          "engine": "transcribe_cpp",
+          "round": 2,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 107.367208,
+          "mel_ms": 1.10800004,
+          "encode_ms": 49.25899887,
+          "decode_ms": 51.45899963,
+          "engine": "transcribe_cpp",
+          "round": 3,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 53.182584,
+          "mel_ms": 4.558375,
+          "encode_ms": 39.624874999999996,
+          "decode_ms": 8.980583000000001,
+          "engine": "nano",
+          "round": 3,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 52.184084,
+          "mel_ms": 4.736667,
+          "encode_ms": 38.657083,
+          "decode_ms": 8.775417000000001,
+          "engine": "nano",
+          "round": 4,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.9445,
+          "mel_ms": 1.031999946,
+          "encode_ms": 47.46500015,
+          "decode_ms": 13.79800034,
+          "engine": "transcribe_cpp",
+          "round": 4,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 86.27,
+          "mel_ms": 1.105999947,
+          "encode_ms": 48.60300064,
+          "decode_ms": 30.83099937,
+          "engine": "transcribe_cpp",
+          "round": 5,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 57.926875,
+          "mel_ms": 4.532917,
+          "encode_ms": 42.476375,
+          "decode_ms": 10.89625,
+          "engine": "nano",
+          "round": 5,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.657,
+          "mel_ms": 4.4724580000000005,
+          "encode_ms": 38.66374999999999,
+          "decode_ms": 9.50575,
+          "engine": "nano",
+          "round": 6,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 94.010917,
+          "mel_ms": 1.090999961,
+          "encode_ms": 48.01100159,
+          "decode_ms": 39.12099838,
+          "engine": "transcribe_cpp",
+          "round": 6,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 71.914125,
+          "mel_ms": 1.050999999,
+          "encode_ms": 47.96699905,
+          "decode_ms": 17.22599983,
+          "engine": "transcribe_cpp",
+          "round": 7,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.981208,
+          "mel_ms": 4.5952079999999995,
+          "encode_ms": 39.331625,
+          "decode_ms": 9.035582999999999,
+          "engine": "nano",
+          "round": 7,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.104667,
+          "mel_ms": 4.5193330000000005,
+          "encode_ms": 38.680917,
+          "decode_ms": 8.887958,
+          "engine": "nano",
+          "round": 8,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 68.636375,
+          "mel_ms": 1.018000007,
+          "encode_ms": 47.34899902,
+          "decode_ms": 15.03499985,
+          "engine": "transcribe_cpp",
+          "round": 8,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.778125,
+          "mel_ms": 0.9929999709,
+          "encode_ms": 47.35800171,
+          "decode_ms": 13.97099972,
+          "engine": "transcribe_cpp",
+          "round": 9,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.29575,
+          "mel_ms": 4.2605,
+          "encode_ms": 38.749375,
+          "decode_ms": 9.270292,
+          "engine": "nano",
+          "round": 9,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.596875,
+          "mel_ms": 4.476542,
+          "encode_ms": 38.709374999999994,
+          "decode_ms": 9.397,
+          "engine": "nano",
+          "round": 10,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.409834,
+          "mel_ms": 0.9879999757,
+          "encode_ms": 47.31200027,
+          "decode_ms": 13.78999996,
+          "engine": "transcribe_cpp",
+          "round": 10,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 68.095875,
+          "mel_ms": 0.9539999962,
+          "encode_ms": 47.43899918,
+          "decode_ms": 14.28199959,
+          "engine": "transcribe_cpp",
+          "round": 11,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.544125,
+          "mel_ms": 4.461583,
+          "encode_ms": 38.650417,
+          "decode_ms": 9.415292,
+          "engine": "nano",
+          "round": 11,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.0315,
+          "mel_ms": 4.44825,
+          "encode_ms": 38.549333,
+          "decode_ms": 9.019708,
+          "engine": "nano",
+          "round": 12,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.162333,
+          "mel_ms": 1.001999974,
+          "encode_ms": 47.39300156,
+          "decode_ms": 13.36999989,
+          "engine": "transcribe_cpp",
+          "round": 12,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 68.082041,
+          "mel_ms": 0.9440000057,
+          "encode_ms": 47.4980011,
+          "decode_ms": 14.35700035,
+          "engine": "transcribe_cpp",
+          "round": 13,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.8365,
+          "mel_ms": 4.46125,
+          "encode_ms": 38.759417,
+          "decode_ms": 9.598917,
+          "engine": "nano",
+          "round": 13,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 53.151,
+          "mel_ms": 4.45125,
+          "encode_ms": 38.561667,
+          "decode_ms": 10.122582999999999,
+          "engine": "nano",
+          "round": 14,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.054959,
+          "mel_ms": 0.9850000143,
+          "encode_ms": 47.48500061,
+          "decode_ms": 13.34899998,
+          "engine": "transcribe_cpp",
+          "round": 14,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.127834,
+          "mel_ms": 1.065999985,
+          "encode_ms": 47.29899979,
+          "decode_ms": 13.29100037,
+          "engine": "transcribe_cpp",
+          "round": 15,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 53.836917,
+          "mel_ms": 4.4236249999999995,
+          "encode_ms": 38.59725,
+          "decode_ms": 10.799916999999999,
+          "engine": "nano",
+          "round": 15,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.968292,
+          "mel_ms": 4.535333,
+          "encode_ms": 38.581334000000005,
+          "decode_ms": 9.83575,
+          "engine": "nano",
+          "round": 16,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 68.171666,
+          "mel_ms": 0.9919999838,
+          "encode_ms": 47.45600128,
+          "decode_ms": 14.23400021,
+          "engine": "transcribe_cpp",
+          "round": 16,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.958208,
+          "mel_ms": 0.9629999995,
+          "encode_ms": 47.44599915,
+          "decode_ms": 13.16899967,
+          "engine": "transcribe_cpp",
+          "round": 17,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 53.503,
+          "mel_ms": 4.46675,
+          "encode_ms": 38.529416,
+          "decode_ms": 10.490959,
+          "engine": "nano",
+          "round": 17,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.384708,
+          "mel_ms": 4.445666,
+          "encode_ms": 38.566875,
+          "decode_ms": 8.356375,
+          "engine": "nano",
+          "round": 18,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.043708,
+          "mel_ms": 0.97299999,
+          "encode_ms": 47.50999832,
+          "decode_ms": 13.08699989,
+          "engine": "transcribe_cpp",
+          "round": 18,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.786667,
+          "mel_ms": 1.003999949,
+          "encode_ms": 47.32600021,
+          "decode_ms": 12.97999954,
+          "engine": "transcribe_cpp",
+          "round": 19,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.020667,
+          "mel_ms": 4.458708,
+          "encode_ms": 38.556332999999995,
+          "decode_ms": 8.990209,
+          "engine": "nano",
+          "round": 19,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.666916,
+          "mel_ms": 4.303291,
+          "encode_ms": 38.562125,
+          "decode_ms": 8.783042,
+          "engine": "nano",
+          "round": 20,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.349375,
+          "mel_ms": 0.9700000286,
+          "encode_ms": 47.38000107,
+          "decode_ms": 12.61699963,
+          "engine": "transcribe_cpp",
+          "round": 20,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 69.600708,
+          "mel_ms": 1.139999986,
+          "encode_ms": 47.7840004,
+          "decode_ms": 15.13500023,
+          "engine": "transcribe_cpp",
+          "round": 21,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 53.944833,
+          "mel_ms": 4.564,
+          "encode_ms": 38.595125,
+          "decode_ms": 10.768082999999999,
+          "engine": "nano",
+          "round": 21,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 53.65775,
+          "mel_ms": 4.264125,
+          "encode_ms": 38.621,
+          "decode_ms": 10.758959,
+          "engine": "nano",
+          "round": 22,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.417125,
+          "mel_ms": 1.011999965,
+          "encode_ms": 47.44100189,
+          "decode_ms": 13.5,
+          "engine": "transcribe_cpp",
+          "round": 22,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 67.085875,
+          "mel_ms": 0.9419999719,
+          "encode_ms": 47.30599976,
+          "decode_ms": 13.48499966,
+          "engine": "transcribe_cpp",
+          "round": 23,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.431833,
+          "mel_ms": 4.320166,
+          "encode_ms": 38.710209,
+          "decode_ms": 9.385916,
+          "engine": "nano",
+          "round": 23,
+          "phase": "measured"
+        }
+      ]
+    },
+    {
+      "file": "fleurs-en.wav",
+      "sha256": "7835bd6ffb54ce38a2a9bcde3905ba424faed94d50a474f21a9cbe9209b869df",
+      "samples": 168960,
+      "pcm_f32_sha256": "e9e56ad21fc203ff1f6e460c6a39424c0732317b1fa53f0cde7b19df3d8f42f0",
+      "padded_samples": 175360,
+      "clip": "fleurs-en.wav",
+      "text": "However, due to the slow communication channels, styles in the West could lag behind by 25 to 30 years",
+      "tokens": [
+        596,
+        614,
+        961,
+        30,
+        304,
+        22,
+        5,
+        519,
+        50,
+        151,
+        551,
+        937,
+        47,
+        165,
+        833,
+        820,
+        961,
+        83,
+        956,
+        536,
+        35,
+        5,
+        96,
+        154,
+        19,
+        127,
+        36,
+        274,
+        774,
+        193,
+        182,
+        941,
+        994,
+        999,
+        22,
+        941,
+        1000,
+        980,
+        38,
+        468
+      ],
+      "encoder_frames": 137,
+      "mel_frames": 1096,
+      "medians_ms": {
+        "nano": 52.2118335,
+        "transcribe_cpp": 66.52324999999999
+      },
+      "ratio_of_medians": 1.2741029291760075,
+      "p25_p75_ms": {
+        "nano": [
+          51.3166255,
+          53.762728499999994
+        ],
+        "transcribe_cpp": [
+          66.24391625,
+          71.50352025000001
+        ]
+      },
+      "trials_ordered": [
+        {
+          "wall_ms": 110.819834,
+          "mel_ms": 1.210999966,
+          "encode_ms": 52.55899811,
+          "decode_ms": 51.60300064,
+          "engine": "transcribe_cpp",
+          "round": 0,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 81.877708,
+          "mel_ms": 4.298209,
+          "encode_ms": 39.742625,
+          "decode_ms": 37.821208,
+          "engine": "nano",
+          "round": 0,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 77.914708,
+          "mel_ms": 7.13125,
+          "encode_ms": 40.405375,
+          "decode_ms": 30.362750000000002,
+          "engine": "nano",
+          "round": 1,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 236.583792,
+          "mel_ms": 3.01699996,
+          "encode_ms": 48.00400162,
+          "decode_ms": 176.9069977,
+          "engine": "transcribe_cpp",
+          "round": 1,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 82.811666,
+          "mel_ms": 1.087000012,
+          "encode_ms": 47.40399933,
+          "decode_ms": 28.72299957,
+          "engine": "transcribe_cpp",
+          "round": 2,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 57.209958,
+          "mel_ms": 4.304958,
+          "encode_ms": 43.401250000000005,
+          "decode_ms": 9.475709,
+          "engine": "nano",
+          "round": 2,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 116.857458,
+          "mel_ms": 4.38125,
+          "encode_ms": 70.849417,
+          "decode_ms": 41.612,
+          "engine": "nano",
+          "round": 3,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 73.769208,
+          "mel_ms": 1.889999986,
+          "encode_ms": 47.4620018,
+          "decode_ms": 18.83799934,
+          "engine": "transcribe_cpp",
+          "round": 3,
+          "phase": "warmup"
+        },
+        {
+          "wall_ms": 91.751833,
+          "mel_ms": 0.9890000224,
+          "encode_ms": 46.50999832,
+          "decode_ms": 38.87799835,
+          "engine": "transcribe_cpp",
+          "round": 4,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 54.935125,
+          "mel_ms": 4.322459,
+          "encode_ms": 40.186541,
+          "decode_ms": 10.409834,
+          "engine": "nano",
+          "round": 4,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.925333,
+          "mel_ms": 4.645792,
+          "encode_ms": 38.653625,
+          "decode_ms": 9.6115,
+          "engine": "nano",
+          "round": 5,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 73.867292,
+          "mel_ms": 1.149000049,
+          "encode_ms": 46.68999863,
+          "decode_ms": 20.13999939,
+          "engine": "transcribe_cpp",
+          "round": 5,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 73.246375,
+          "mel_ms": 0.9390000105,
+          "encode_ms": 48.12900162,
+          "decode_ms": 18.97400093,
+          "engine": "transcribe_cpp",
+          "round": 6,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 69.815541,
+          "mel_ms": 4.330583,
+          "encode_ms": 40.172459,
+          "decode_ms": 25.29625,
+          "engine": "nano",
+          "round": 6,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.702583,
+          "mel_ms": 4.389584,
+          "encode_ms": 39.178083,
+          "decode_ms": 9.119250000000001,
+          "engine": "nano",
+          "round": 7,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 111.939333,
+          "mel_ms": 0.976000011,
+          "encode_ms": 52.10400009,
+          "decode_ms": 53.20199966,
+          "engine": "transcribe_cpp",
+          "round": 7,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.472792,
+          "mel_ms": 0.9879999757,
+          "encode_ms": 46.375,
+          "decode_ms": 13.74100018,
+          "engine": "transcribe_cpp",
+          "round": 8,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.779291,
+          "mel_ms": 4.159583,
+          "encode_ms": 38.663958,
+          "decode_ms": 8.940792,
+          "engine": "nano",
+          "round": 8,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.312834,
+          "mel_ms": 4.300625,
+          "encode_ms": 38.533792,
+          "decode_ms": 8.465042,
+          "engine": "nano",
+          "round": 9,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.848709,
+          "mel_ms": 1,
+          "encode_ms": 46.38499832,
+          "decode_ms": 14.12300014,
+          "engine": "transcribe_cpp",
+          "round": 9,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.930542,
+          "mel_ms": 1.018000007,
+          "encode_ms": 46.74300003,
+          "decode_ms": 13.95400047,
+          "engine": "transcribe_cpp",
+          "round": 10,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.328,
+          "mel_ms": 4.233874999999999,
+          "encode_ms": 38.719958999999996,
+          "decode_ms": 8.359208,
+          "engine": "nano",
+          "round": 10,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 53.894541,
+          "mel_ms": 4.108,
+          "encode_ms": 38.582458,
+          "decode_ms": 11.190999999999999,
+          "engine": "nano",
+          "round": 11,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.691167,
+          "mel_ms": 1.001000047,
+          "encode_ms": 46.40000153,
+          "decode_ms": 14.0170002,
+          "engine": "transcribe_cpp",
+          "round": 11,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.205542,
+          "mel_ms": 0.9309999943,
+          "encode_ms": 46.38100052,
+          "decode_ms": 13.56999969,
+          "engine": "transcribe_cpp",
+          "round": 12,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 54.75525,
+          "mel_ms": 4.3085830000000005,
+          "encode_ms": 38.894625000000005,
+          "decode_ms": 11.53575,
+          "engine": "nano",
+          "round": 12,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.79025,
+          "mel_ms": 4.3154580000000005,
+          "encode_ms": 38.570708,
+          "decode_ms": 9.885667000000002,
+          "engine": "nano",
+          "round": 13,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 65.789125,
+          "mel_ms": 1.044999957,
+          "encode_ms": 46.38999939,
+          "decode_ms": 13.15799999,
+          "engine": "transcribe_cpp",
+          "round": 13,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.266291,
+          "mel_ms": 0.9029999971,
+          "encode_ms": 46.43299866,
+          "decode_ms": 13.71800041,
+          "engine": "transcribe_cpp",
+          "round": 14,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.971625,
+          "mel_ms": 4.265458,
+          "encode_ms": 38.564458,
+          "decode_ms": 9.125292,
+          "engine": "nano",
+          "round": 14,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.872625,
+          "mel_ms": 4.3461669999999994,
+          "encode_ms": 38.648416,
+          "decode_ms": 8.86425,
+          "engine": "nano",
+          "round": 15,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.475417,
+          "mel_ms": 0.9110000134,
+          "encode_ms": 46.47499847,
+          "decode_ms": 13.94799995,
+          "engine": "transcribe_cpp",
+          "round": 15,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 68.399958,
+          "mel_ms": 0.949000001,
+          "encode_ms": 48.13700104,
+          "decode_ms": 14.02600002,
+          "engine": "transcribe_cpp",
+          "round": 16,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 50.999542,
+          "mel_ms": 4.250334,
+          "encode_ms": 38.569041,
+          "decode_ms": 8.164667,
+          "engine": "nano",
+          "round": 16,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 53.367291,
+          "mel_ms": 4.18725,
+          "encode_ms": 38.492917,
+          "decode_ms": 10.67225,
+          "engine": "nano",
+          "round": 17,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.183583,
+          "mel_ms": 0.9800000191,
+          "encode_ms": 46.47700119,
+          "decode_ms": 13.23700047,
+          "engine": "transcribe_cpp",
+          "round": 17,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 65.621416,
+          "mel_ms": 0.9419999719,
+          "encode_ms": 46.35300064,
+          "decode_ms": 12.93099976,
+          "engine": "transcribe_cpp",
+          "round": 18,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.119084,
+          "mel_ms": 4.267957999999999,
+          "encode_ms": 38.441167,
+          "decode_ms": 8.395125,
+          "engine": "nano",
+          "round": 18,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 51.645709,
+          "mel_ms": 4.2855419999999995,
+          "encode_ms": 38.503541000000006,
+          "decode_ms": 8.842584,
+          "engine": "nano",
+          "round": 19,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.571083,
+          "mel_ms": 0.9419999719,
+          "encode_ms": 46.37099838,
+          "decode_ms": 13.92399979,
+          "engine": "transcribe_cpp",
+          "round": 19,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.307583,
+          "mel_ms": 0.97299999,
+          "encode_ms": 46.375,
+          "decode_ms": 13.5010004,
+          "engine": "transcribe_cpp",
+          "round": 20,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 52.452042,
+          "mel_ms": 4.269666,
+          "encode_ms": 38.716625,
+          "decode_ms": 9.449792,
+          "engine": "nano",
+          "round": 20,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 56.702833,
+          "mel_ms": 4.408583,
+          "encode_ms": 38.653875,
+          "decode_ms": 13.620875,
+          "engine": "nano",
+          "round": 21,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 72.538041,
+          "mel_ms": 1.159000039,
+          "encode_ms": 46.56000137,
+          "decode_ms": 19.13400078,
+          "engine": "transcribe_cpp",
+          "round": 21,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.421667,
+          "mel_ms": 0.9129999876,
+          "encode_ms": 46.55799866,
+          "decode_ms": 13.70600033,
+          "engine": "transcribe_cpp",
+          "round": 22,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 50.966083,
+          "mel_ms": 4.140459,
+          "encode_ms": 38.49779100000001,
+          "decode_ms": 8.307667,
+          "engine": "nano",
+          "round": 22,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 50.829542,
+          "mel_ms": 4.165125000000001,
+          "encode_ms": 38.422666,
+          "decode_ms": 8.226291999999999,
+          "engine": "nano",
+          "round": 23,
+          "phase": "measured"
+        },
+        {
+          "wall_ms": 66.236458,
+          "mel_ms": 0.8809999824,
+          "encode_ms": 46.41199875,
+          "decode_ms": 13.8380003,
+          "engine": "transcribe_cpp",
+          "round": 23,
+          "phase": "measured"
+        }
+      ]
+    }
+  ]
+}

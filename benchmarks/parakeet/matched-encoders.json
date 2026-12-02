@@ -1,0 +1,1026 @@
+{
+  "system": "macOS-27.0-arm64-arm-64bit",
+  "chip": "Apple M3 Ultra",
+  "mlx": "0.32.5",
+  "parakeet_mlx": "0.8.0",
+  "python": "3.12.9",
+  "gguf_conversion_sha256": "6f27fc942a6a642d3035a49e71bd7f67194e2e15b19d7168774613462ca5364e",
+  "checkpoint_config_sha256": "7b9382903ec937f814ca056c65f7829b6d82ed27f6c27bea47792788a69180c0",
+  "mlx_model_config_sha256": "48d259867a9e0b823b0de7c219ba046e8b12328288c500002d16057220adabdc",
+  "bridge_sha256": "25d82f7a41a1e3065704aa151ab9ff8b6018dc257b3926456c5fef11ac70b826",
+  "weight_quantization": {
+    "bits": 8,
+    "group_size": 32
+  },
+  "activation_dtype": "float32",
+  "batch": 1,
+  "warmup_pairs": 3,
+  "measured_pairs": 20,
+  "samples": {
+    "jfk.wav": {
+      "wav_sha256": "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e",
+      "pcm_samples": 176000,
+      "mel_sha256": "c4ba738975edbc8d257cbf8a96399c63acf9adf7b5e5afe404becd41554fca00",
+      "mel_shape": [
+        1140,
+        128
+      ],
+      "encoder_shape": [
+        143,
+        1024
+      ],
+      "encoder_reference_peak": 2.9243574142456055,
+      "encoder_max_abs_error": 3.0994415283203125e-06,
+      "encoder_rmse": 5.378243628229029e-08,
+      "token_ids": [
+        117,
+        107,
+        961,
+        184,
+        269,
+        529,
+        62,
+        505,
+        44,
+        286,
+        961,
+        538,
+        109,
+        52,
+        11,
+        41,
+        949,
+        19,
+        341,
+        300,
+        134,
+        105,
+        75,
+        41,
+        962,
+        517,
+        965,
+        52,
+        11,
+        41,
+        134,
+        105,
+        75,
+        41,
+        949,
+        19,
+        341,
+        300,
+        962
+      ],
+      "transcript": "And so, my fellow Americans, ask not what your country can do for you. Ask what you can do for your country.",
+      "trials": [
+        {
+          "pair": 1,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 53.107125,
+            "frontend_ms": 4.183375,
+            "encoder_ms": 38.811375,
+            "decoder_ms": 10.112375
+          },
+          "mlx": {
+            "total_ms": 48.500667,
+            "frontend_ms": 4.229917,
+            "encoder_ms": 33.910042,
+            "decoder_ms": 10.360708
+          }
+        },
+        {
+          "pair": 2,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 49.75575,
+            "frontend_ms": 4.437083,
+            "encoder_ms": 34.61075,
+            "decoder_ms": 10.707917
+          },
+          "native": {
+            "total_ms": 52.067791,
+            "frontend_ms": 4.433666,
+            "encoder_ms": 38.72225,
+            "decoder_ms": 8.911875
+          }
+        },
+        {
+          "pair": 3,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.050208,
+            "frontend_ms": 4.50675,
+            "encoder_ms": 38.739417,
+            "decoder_ms": 8.804041
+          },
+          "mlx": {
+            "total_ms": 47.62025,
+            "frontend_ms": 4.5595,
+            "encoder_ms": 34.350958,
+            "decoder_ms": 8.709792
+          }
+        },
+        {
+          "pair": 4,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 47.598041,
+            "frontend_ms": 4.449458,
+            "encoder_ms": 34.548583,
+            "decoder_ms": 8.6
+          },
+          "native": {
+            "total_ms": 50.929542,
+            "frontend_ms": 4.310042,
+            "encoder_ms": 38.46975,
+            "decoder_ms": 8.14975
+          }
+        },
+        {
+          "pair": 5,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.833709,
+            "frontend_ms": 4.351625,
+            "encoder_ms": 38.621167,
+            "decoder_ms": 9.860917
+          },
+          "mlx": {
+            "total_ms": 47.152625,
+            "frontend_ms": 4.505041,
+            "encoder_ms": 34.183584,
+            "decoder_ms": 8.464
+          }
+        },
+        {
+          "pair": 6,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 49.074833,
+            "frontend_ms": 4.470583,
+            "encoder_ms": 34.7215,
+            "decoder_ms": 9.88275
+          },
+          "native": {
+            "total_ms": 52.231375,
+            "frontend_ms": 4.381625,
+            "encoder_ms": 38.709375,
+            "decoder_ms": 9.140375
+          }
+        },
+        {
+          "pair": 7,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.067167,
+            "frontend_ms": 4.645917,
+            "encoder_ms": 38.861875,
+            "decoder_ms": 8.559375
+          },
+          "mlx": {
+            "total_ms": 49.738458,
+            "frontend_ms": 4.235875,
+            "encoder_ms": 34.841958,
+            "decoder_ms": 10.660625
+          }
+        },
+        {
+          "pair": 8,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 47.893834,
+            "frontend_ms": 4.282834,
+            "encoder_ms": 34.617833,
+            "decoder_ms": 8.993167
+          },
+          "native": {
+            "total_ms": 53.79425,
+            "frontend_ms": 4.509792,
+            "encoder_ms": 40.091166,
+            "decoder_ms": 9.193292
+          }
+        },
+        {
+          "pair": 9,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.202584,
+            "frontend_ms": 4.424834,
+            "encoder_ms": 38.690583,
+            "decoder_ms": 9.087167
+          },
+          "mlx": {
+            "total_ms": 49.515083,
+            "frontend_ms": 4.485291,
+            "encoder_ms": 34.087375,
+            "decoder_ms": 10.942417
+          }
+        },
+        {
+          "pair": 10,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 50.342708,
+            "frontend_ms": 4.458958,
+            "encoder_ms": 34.665209,
+            "decoder_ms": 11.218541
+          },
+          "native": {
+            "total_ms": 53.80375,
+            "frontend_ms": 4.441333,
+            "encoder_ms": 38.638958,
+            "decoder_ms": 10.723459
+          }
+        },
+        {
+          "pair": 11,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.6895,
+            "frontend_ms": 4.374333,
+            "encoder_ms": 38.749708,
+            "decoder_ms": 9.565459
+          },
+          "mlx": {
+            "total_ms": 48.009,
+            "frontend_ms": 4.527583,
+            "encoder_ms": 34.633042,
+            "decoder_ms": 8.848375
+          }
+        },
+        {
+          "pair": 12,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 49.18075,
+            "frontend_ms": 4.351875,
+            "encoder_ms": 34.482291,
+            "decoder_ms": 10.346584
+          },
+          "native": {
+            "total_ms": 52.369667,
+            "frontend_ms": 4.349625,
+            "encoder_ms": 38.509459,
+            "decoder_ms": 9.510583
+          }
+        },
+        {
+          "pair": 13,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.011958,
+            "frontend_ms": 4.292333,
+            "encoder_ms": 38.601084,
+            "decoder_ms": 9.118541
+          },
+          "mlx": {
+            "total_ms": 49.945958,
+            "frontend_ms": 4.455958,
+            "encoder_ms": 34.89,
+            "decoder_ms": 10.6
+          }
+        },
+        {
+          "pair": 14,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 53.187792,
+            "frontend_ms": 4.477875,
+            "encoder_ms": 38.931959,
+            "decoder_ms": 9.777958
+          },
+          "native": {
+            "total_ms": 51.817625,
+            "frontend_ms": 4.522125,
+            "encoder_ms": 38.638875,
+            "decoder_ms": 8.656625
+          }
+        },
+        {
+          "pair": 15,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 51.858041,
+            "frontend_ms": 4.461041,
+            "encoder_ms": 38.805625,
+            "decoder_ms": 8.591375
+          },
+          "mlx": {
+            "total_ms": 46.864708,
+            "frontend_ms": 4.288625,
+            "encoder_ms": 34.194083,
+            "decoder_ms": 8.382
+          }
+        },
+        {
+          "pair": 16,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 49.777208,
+            "frontend_ms": 4.399958,
+            "encoder_ms": 34.578208,
+            "decoder_ms": 10.799042
+          },
+          "native": {
+            "total_ms": 51.901167,
+            "frontend_ms": 4.417417,
+            "encoder_ms": 38.605208,
+            "decoder_ms": 8.878542
+          }
+        },
+        {
+          "pair": 17,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.3885,
+            "frontend_ms": 4.507417,
+            "encoder_ms": 38.891875,
+            "decoder_ms": 8.989208
+          },
+          "mlx": {
+            "total_ms": 48.555208,
+            "frontend_ms": 4.480042,
+            "encoder_ms": 34.615708,
+            "decoder_ms": 9.459458
+          }
+        },
+        {
+          "pair": 18,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 47.545459,
+            "frontend_ms": 4.452125,
+            "encoder_ms": 34.5235,
+            "decoder_ms": 8.569834
+          },
+          "native": {
+            "total_ms": 52.092166,
+            "frontend_ms": 4.442083,
+            "encoder_ms": 38.640667,
+            "decoder_ms": 9.009416
+          }
+        },
+        {
+          "pair": 19,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 51.389291,
+            "frontend_ms": 4.447833,
+            "encoder_ms": 38.590833,
+            "decoder_ms": 8.350625
+          },
+          "mlx": {
+            "total_ms": 47.528458,
+            "frontend_ms": 4.369833,
+            "encoder_ms": 34.63325,
+            "decoder_ms": 8.525375
+          }
+        },
+        {
+          "pair": 20,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 50.761084,
+            "frontend_ms": 4.473667,
+            "encoder_ms": 34.589917,
+            "decoder_ms": 11.6975
+          },
+          "native": {
+            "total_ms": 51.786583,
+            "frontend_ms": 4.506,
+            "encoder_ms": 38.8705,
+            "decoder_ms": 8.410083
+          }
+        }
+      ],
+      "summary": {
+        "native": {
+          "total_ms": {
+            "min": 50.929542,
+            "p25": 51.8903855,
+            "median": 52.079978499999996,
+            "p75": 52.463750000000005,
+            "max": 53.80375
+          },
+          "frontend_ms": {
+            "min": 4.183375,
+            "p25": 4.368656,
+            "median": 4.4374994999999995,
+            "p75": 4.5061875,
+            "max": 4.645917
+          },
+          "encoder_ms": {
+            "min": 38.46975,
+            "p25": 38.61717725,
+            "median": 38.699979,
+            "p75": 38.8070625,
+            "max": 40.091166
+          },
+          "decoder_ms": {
+            "min": 8.14975,
+            "p25": 8.6403125,
+            "median": 8.999312,
+            "p75": 9.272614749999999,
+            "max": 10.723459
+          }
+        },
+        "mlx": {
+          "total_ms": {
+            "min": 46.864708,
+            "p25": 47.61469775,
+            "median": 48.8150205,
+            "p75": 49.7611145,
+            "max": 53.187792
+          },
+          "frontend_ms": {
+            "min": 4.229917,
+            "p25": 4.3653435,
+            "median": 4.4540415,
+            "p75": 4.47841675,
+            "max": 4.5595
+          },
+          "encoder_ms": {
+            "min": 33.910042,
+            "p25": 34.44945774999999,
+            "median": 34.600333500000005,
+            "p75": 34.64123975,
+            "max": 38.931959
+          },
+          "decoder_ms": {
+            "min": 8.382,
+            "p25": 8.682344,
+            "median": 9.830354,
+            "p75": 10.672448,
+            "max": 11.6975
+          }
+        }
+      }
+    },
+    "fleurs-en.wav": {
+      "wav_sha256": "7835bd6ffb54ce38a2a9bcde3905ba424faed94d50a474f21a9cbe9209b869df",
+      "pcm_samples": 168960,
+      "mel_sha256": "b6a4b8a53287eaa1fe2549e5dd3fff03e5dc5d9c306dbfeea4514ea74d429be1",
+      "mel_shape": [
+        1096,
+        128
+      ],
+      "encoder_shape": [
+        137,
+        1024
+      ],
+      "encoder_reference_peak": 2.9425628185272217,
+      "encoder_max_abs_error": 4.0531158447265625e-06,
+      "encoder_rmse": 6.485293368996281e-08,
+      "token_ids": [
+        596,
+        614,
+        961,
+        30,
+        304,
+        22,
+        5,
+        519,
+        50,
+        151,
+        551,
+        937,
+        47,
+        165,
+        833,
+        820,
+        961,
+        83,
+        956,
+        536,
+        35,
+        5,
+        96,
+        154,
+        19,
+        127,
+        36,
+        274,
+        774,
+        193,
+        182,
+        941,
+        994,
+        999,
+        22,
+        941,
+        1000,
+        980,
+        38,
+        468
+      ],
+      "transcript": "However, due to the slow communication channels, styles in the West could lag behind by 25 to 30 years",
+      "trials": [
+        {
+          "pair": 1,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 48.49325,
+            "frontend_ms": 4.018333,
+            "encoder_ms": 33.658958,
+            "decoder_ms": 10.815959
+          },
+          "native": {
+            "total_ms": 51.386333,
+            "frontend_ms": 4.104417,
+            "encoder_ms": 38.477791,
+            "decoder_ms": 8.804125
+          }
+        },
+        {
+          "pair": 2,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.439541,
+            "frontend_ms": 4.189541,
+            "encoder_ms": 38.512875,
+            "decoder_ms": 9.737125
+          },
+          "mlx": {
+            "total_ms": 47.895208,
+            "frontend_ms": 4.234125,
+            "encoder_ms": 34.5025,
+            "decoder_ms": 9.158583
+          }
+        },
+        {
+          "pair": 3,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 46.759167,
+            "frontend_ms": 4.309125,
+            "encoder_ms": 33.890709,
+            "decoder_ms": 8.559333
+          },
+          "native": {
+            "total_ms": 51.341083,
+            "frontend_ms": 4.23325,
+            "encoder_ms": 38.481042,
+            "decoder_ms": 8.626791
+          }
+        },
+        {
+          "pair": 4,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 53.680792,
+            "frontend_ms": 4.235042,
+            "encoder_ms": 38.532875,
+            "decoder_ms": 10.912875
+          },
+          "mlx": {
+            "total_ms": 48.277166,
+            "frontend_ms": 4.202958,
+            "encoder_ms": 34.406208,
+            "decoder_ms": 9.668
+          }
+        },
+        {
+          "pair": 5,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 47.631333,
+            "frontend_ms": 4.250167,
+            "encoder_ms": 34.435458,
+            "decoder_ms": 8.945708
+          },
+          "native": {
+            "total_ms": 62.396166,
+            "frontend_ms": 4.286708,
+            "encoder_ms": 38.699667,
+            "decoder_ms": 19.409791
+          }
+        },
+        {
+          "pair": 6,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.86175,
+            "frontend_ms": 4.423208,
+            "encoder_ms": 39.800958,
+            "decoder_ms": 8.637584
+          },
+          "mlx": {
+            "total_ms": 49.711416,
+            "frontend_ms": 4.269541,
+            "encoder_ms": 34.382792,
+            "decoder_ms": 11.059083
+          }
+        },
+        {
+          "pair": 7,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 46.428958,
+            "frontend_ms": 4.144416,
+            "encoder_ms": 33.830667,
+            "decoder_ms": 8.453875
+          },
+          "native": {
+            "total_ms": 51.328791,
+            "frontend_ms": 4.261875,
+            "encoder_ms": 38.522375,
+            "decoder_ms": 8.544541
+          }
+        },
+        {
+          "pair": 8,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 53.310833,
+            "frontend_ms": 4.243041,
+            "encoder_ms": 38.572459,
+            "decoder_ms": 10.495333
+          },
+          "mlx": {
+            "total_ms": 46.383917,
+            "frontend_ms": 4.0475,
+            "encoder_ms": 33.932208,
+            "decoder_ms": 8.404209
+          }
+        },
+        {
+          "pair": 9,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 49.195833,
+            "frontend_ms": 4.193291,
+            "encoder_ms": 33.767584,
+            "decoder_ms": 11.234958
+          },
+          "native": {
+            "total_ms": 54.141334,
+            "frontend_ms": 4.181667,
+            "encoder_ms": 38.577417,
+            "decoder_ms": 11.38225
+          }
+        },
+        {
+          "pair": 10,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.991375,
+            "frontend_ms": 4.151542,
+            "encoder_ms": 38.55225,
+            "decoder_ms": 10.287583
+          },
+          "mlx": {
+            "total_ms": 50.089709,
+            "frontend_ms": 4.298084,
+            "encoder_ms": 34.349,
+            "decoder_ms": 11.442625
+          }
+        },
+        {
+          "pair": 11,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 51.522334,
+            "frontend_ms": 4.3255,
+            "encoder_ms": 34.911,
+            "decoder_ms": 12.285834
+          },
+          "native": {
+            "total_ms": 52.062125,
+            "frontend_ms": 4.344209,
+            "encoder_ms": 38.642458,
+            "decoder_ms": 9.075458
+          }
+        },
+        {
+          "pair": 12,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.256,
+            "frontend_ms": 4.394666,
+            "encoder_ms": 38.757334,
+            "decoder_ms": 9.104
+          },
+          "mlx": {
+            "total_ms": 48.522208,
+            "frontend_ms": 4.188,
+            "encoder_ms": 33.919166,
+            "decoder_ms": 10.415042
+          }
+        },
+        {
+          "pair": 13,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 47.386083,
+            "frontend_ms": 4.154083,
+            "encoder_ms": 33.882834,
+            "decoder_ms": 9.349166
+          },
+          "native": {
+            "total_ms": 51.671167,
+            "frontend_ms": 4.5905,
+            "encoder_ms": 38.551625,
+            "decoder_ms": 8.529042
+          }
+        },
+        {
+          "pair": 14,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.298875,
+            "frontend_ms": 4.244833,
+            "encoder_ms": 38.52925,
+            "decoder_ms": 9.524792
+          },
+          "mlx": {
+            "total_ms": 69.454833,
+            "frontend_ms": 4.232417,
+            "encoder_ms": 37.792791,
+            "decoder_ms": 27.429625
+          }
+        },
+        {
+          "pair": 15,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 48.0265,
+            "frontend_ms": 4.29125,
+            "encoder_ms": 34.320541,
+            "decoder_ms": 9.414709
+          },
+          "native": {
+            "total_ms": 52.207042,
+            "frontend_ms": 4.229792,
+            "encoder_ms": 38.526583,
+            "decoder_ms": 9.450667
+          }
+        },
+        {
+          "pair": 16,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 53.78075,
+            "frontend_ms": 4.20425,
+            "encoder_ms": 38.533583,
+            "decoder_ms": 11.042917
+          },
+          "mlx": {
+            "total_ms": 49.461875,
+            "frontend_ms": 4.162917,
+            "encoder_ms": 34.480125,
+            "decoder_ms": 10.818833
+          }
+        },
+        {
+          "pair": 17,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 46.783875,
+            "frontend_ms": 4.336917,
+            "encoder_ms": 33.91325,
+            "decoder_ms": 8.533708
+          },
+          "native": {
+            "total_ms": 52.448166,
+            "frontend_ms": 4.265,
+            "encoder_ms": 38.48375,
+            "decoder_ms": 9.699416
+          }
+        },
+        {
+          "pair": 18,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 52.560666,
+            "frontend_ms": 4.145458,
+            "encoder_ms": 38.521042,
+            "decoder_ms": 9.894166
+          },
+          "mlx": {
+            "total_ms": 47.254958,
+            "frontend_ms": 4.230708,
+            "encoder_ms": 33.802375,
+            "decoder_ms": 9.221875
+          }
+        },
+        {
+          "pair": 19,
+          "order": [
+            "mlx",
+            "native"
+          ],
+          "mlx": {
+            "total_ms": 48.099291,
+            "frontend_ms": 4.053041,
+            "encoder_ms": 34.4255,
+            "decoder_ms": 9.62075
+          },
+          "native": {
+            "total_ms": 54.802209,
+            "frontend_ms": 4.280375,
+            "encoder_ms": 38.582709,
+            "decoder_ms": 11.939125
+          }
+        },
+        {
+          "pair": 20,
+          "order": [
+            "native",
+            "mlx"
+          ],
+          "native": {
+            "total_ms": 53.590959,
+            "frontend_ms": 4.324417,
+            "encoder_ms": 38.570042,
+            "decoder_ms": 10.6965
+          },
+          "mlx": {
+            "total_ms": 48.911833,
+            "frontend_ms": 4.307792,
+            "encoder_ms": 34.657625,
+            "decoder_ms": 9.946416
+          }
+        }
+      ],
+      "summary": {
+        "native": {
+          "total_ms": {
+            "min": 51.328791,
+            "p25": 52.17081275,
+            "median": 52.504416,
+            "p75": 53.61341725,
+            "max": 62.396166
+          },
+          "frontend_ms": {
+            "min": 4.104417,
+            "p25": 4.20057275,
+            "median": 4.243937,
+            "p75": 4.29613525,
+            "max": 4.5905
+          },
+          "encoder_ms": {
+            "min": 38.477791,
+            "p25": 38.52204175,
+            "median": 38.542604,
+            "p75": 38.578739999999996,
+            "max": 39.800958
+          },
+          "decoder_ms": {
+            "min": 8.529042,
+            "p25": 9.00762475,
+            "median": 9.7182705,
+            "p75": 10.75059375,
+            "max": 19.409791
+          }
+        },
+        "mlx": {
+          "total_ms": {
+            "min": 46.383917,
+            "p25": 47.35330175,
+            "median": 48.1882285,
+            "p75": 49.2623435,
+            "max": 69.454833
+          },
+          "frontend_ms": {
+            "min": 4.018333,
+            "p25": 4.1607085,
+            "median": 4.2315625,
+            "p75": 4.2929585,
+            "max": 4.336917
+          },
+          "encoder_ms": {
+            "min": 33.658958,
+            "p25": 33.88874025,
+            "median": 34.3347705,
+            "p75": 34.44662475,
+            "max": 37.792791
+          },
+          "decoder_ms": {
+            "min": 8.404209,
+            "p25": 9.105364250000001,
+            "median": 9.644375,
+            "p75": 10.878895499999999,
+            "max": 27.429625
+          }
+        }
+      }
+    }
+  }
+}

@@ -169,8 +169,10 @@ pub const Pool = struct {
     pub fn start(p: *Pool) void {
         const cores = std.Thread.getCpuCount() catch 2;
         const want = @min(max_workers, cores -| 1);
+        // A worker may first run after the caller has published its first job.
+        const initial_seq = p.seq.load(.acquire);
         for (0..want) |i| {
-            p.threads[i] = std.Thread.spawn(.{}, work, .{ p, i + 1 }) catch break;
+            p.threads[i] = std.Thread.spawn(.{}, work, .{ p, i + 1, initial_seq }) catch break;
             p.workers += 1;
         }
     }
@@ -206,10 +208,10 @@ pub const Pool = struct {
         while (p.finished.load(.acquire) != p.workers) std.atomic.spinLoopHint();
     }
 
-    fn work(p: *Pool, part: usize) void {
+    fn work(p: *Pool, part: usize, initial_seq: u32) void {
         // Kept across sleeps: a product published before this thread woke
         // is still one it has not done.
-        var seen = p.seq.load(.acquire);
+        var seen = initial_seq;
         while (true) {
             p.wake.waitUncancelable(p.io);
             if (p.quit.load(.acquire)) return;
@@ -343,5 +345,19 @@ test "the pool's shared product equals the plain one, utterance after utterance"
             try std.testing.expectEqualSlices(f32, want, got);
         }
         pool.end();
+    }
+}
+
+test "a newly started pool can immediately process its first product" {
+    const w = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    for (0..16) |_| {
+        var pool: Pool = .{ .io = std.testing.io };
+        pool.start();
+        defer pool.stop();
+        var got: [8]f32 = undefined;
+        pool.begin();
+        pool.apply(&w, null, &.{1}, &got);
+        pool.end();
+        try std.testing.expectEqualSlices(f32, &w, &got);
     }
 }

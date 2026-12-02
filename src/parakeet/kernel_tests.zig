@@ -67,7 +67,7 @@ test "linear over affine 8-bit weights: plain, with bias and silu, and added to 
     defer gpa.free(want);
 
     var p: gpu.Params = .{ .w = codes_at, .s = scales_at, .b = biases_at, .bias = bias_at, .rows = rows, .x = 0, .xs = n, .y = padded * n, .ys = m, .n = n, .m = m };
-    const threads = (padded / gpu.tile_rows) * (m / gpu.tile_outputs) * gpu.tile_threads;
+    const threads = gpu.q8Tiles(rows, m) * gpu.tile_threads;
 
     // Plain: y = W x. Rows past `rows` are not written.
     @memset(y, -7);
